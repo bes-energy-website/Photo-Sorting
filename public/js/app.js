@@ -109,7 +109,7 @@ async function checkBackend() {
     }
     const cfg = await getServerConfig();
     const notes = [];
-    if (!cfg.aiConfigured) notes.push("the Worker has no <code>ANTHROPIC_API_KEY</code>, so AI scoring and captions are unavailable");
+    if (!cfg.aiConfigured) notes.push("no AI is configured, so scoring and captions are unavailable");
     if (!cfg.googleClientId) notes.push("Google Photos is not configured (<code>GOOGLE_CLIENT_ID</code>)");
     if (cfg.requiresAccessCode && !settings.accessCode) notes.push("this Worker needs an access code: enter it in Settings");
     banner(notes.length ? `Note: ${notes.join("; ")}.` : "");

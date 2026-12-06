@@ -23,7 +23,7 @@
  * every page except /login/ and every /api/* call needs a signed-in session.
  *
  * Secrets / variables (set in the Cloudflare dashboard or with `wrangler secret put`):
- *   ANTHROPIC_API_KEY   (secret, required)  Claude API key
+ *   ANTHROPIC_API_KEY   (secret, optional)  Claude API key; without it the Workers AI binding (AI) is used
  *   GOOGLE_CLIENT_ID    (var, required for Google Photos) OAuth 2.0 Web client ID
  *   SETUP_KEY           (secret, required)  creates the first account and resets forgotten passwords
  *   ALLOWED_ORIGINS     (var, optional)     extra origins allowed to call /api (CORS)
@@ -32,6 +32,7 @@
  *   CLAUDE_MODEL_CAPTION(var, optional)     default claude-sonnet-5-5
  * Bindings:
  *   DB                  (D1, required)      users and sessions
+ *   AI                  (Workers AI)        fallback scoring/captions when there is no ANTHROPIC_API_KEY
  *   SCORE_CACHE         (KV, optional)      server-side score cache so no photo is scored twice
  *   LIBRARY             (R2, required for "My library") saved photos, per user
  */
@@ -98,7 +99,8 @@ export default {
           {
             googleClientId: env.GOOGLE_CLIENT_ID || "",
             requiresAccessCode: Boolean(env.APP_ACCESS_CODE),
-            aiConfigured: Boolean(env.ANTHROPIC_API_KEY),
+            aiConfigured: Boolean(aiProvider(env)),
+            aiProvider: aiProvider(env),
           },
           200,
           cors
@@ -221,6 +223,64 @@ async function callClaude(env, { model, system, content, tool, maxTokens }) {
   return block.input;
 }
 
+/* ------------------------------------------------------------------ */
+/* AI provider: Claude when ANTHROPIC_API_KEY is set, otherwise        */
+/* Cloudflare Workers AI (binding AI, no key, free daily allowance).   */
+/* ------------------------------------------------------------------ */
+
+const WORKERS_AI_MODEL = "@cf/meta/llama-4-scout-17b-16e-instruct";
+
+function aiProvider(env) {
+  if (env.ANTHROPIC_API_KEY) return "claude";
+  if (env.AI) return "workers-ai";
+  return null;
+}
+
+/** Pull a JSON object out of a Workers AI response (object, JSON string, or text containing JSON). */
+function parseAiJson(res) {
+  const r = res?.response ?? res;
+  if (r && typeof r === "object") return r;
+  const text = String(r || "");
+  try {
+    return JSON.parse(text);
+  } catch {
+    const m = text.match(/\{[\s\S]*\}/);
+    if (m) {
+      try {
+        return JSON.parse(m[0]);
+      } catch {
+        /* fall through */
+      }
+    }
+  }
+  return null;
+}
+
+/** One Workers AI vision call: system prompt + images + text, JSON output following `schema`. */
+async function workersAiJson(env, { system, images, text, schema, maxTokens = 400 }) {
+  const content = [
+    ...images.map((b64) => ({ type: "image_url", image_url: { url: `data:image/jpeg;base64,${b64}` } })),
+    { type: "text", text: `${text}\nReply with JSON only.` },
+  ];
+  let res;
+  try {
+    res = await env.AI.run(WORKERS_AI_MODEL, {
+      messages: [
+        { role: "system", content: system },
+        { role: "user", content },
+      ],
+      guided_json: schema,
+      max_tokens: maxTokens,
+      temperature: 0.2,
+    });
+  } catch (err) {
+    throw new HttpError(502, `Cloudflare AI error: ${String(err?.message || err).slice(0, 200)}`);
+  }
+  const out = parseAiJson(res);
+  if (!out) throw new HttpError(502, "Cloudflare AI returned no usable result");
+  return out;
+}
+
 function clampInt(v, lo, hi) {
   const n = Math.round(Number(v));
   if (!Number.isFinite(n)) return lo;
@@ -337,19 +397,63 @@ async function handleScore(request, env, ctx, cors) {
   const results = {};
 
   // 1. Server-side cache
+  const provider = aiProvider(env);
+  if (!provider) throw new HttpError(500, "No AI configured: add ANTHROPIC_API_KEY or the Workers AI binding");
+  const cacheKey = (id) => `score:${SCORE_CACHE_VERSION}:${provider === "claude" ? "" : "wai:"}${id}`;
   const kv = env.SCORE_CACHE;
   if (kv) {
     await Promise.all(
       photos.map(async (p) => {
-        const hit = await kv.get(`score:${SCORE_CACHE_VERSION}:${p.id}`, "json");
+        const hit = await kv.get(cacheKey(p.id), "json");
         if (hit) results[p.id] = { ...hit, cached: true };
       })
     );
   }
   const todo = photos.filter((p) => !results[p.id]);
 
-  // 2. Claude for the rest
-  if (todo.length) {
+  const clean = (r) => {
+    const reasons = SCORE_TOOL.input_schema.properties.results.items.properties.exclude_reason.enum;
+    const c = {
+      composition: clampInt(r.composition, 1, 10),
+      lighting: clampInt(r.lighting, 1, 10),
+      subject: clampInt(r.subject, 1, 10),
+      appeal: clampInt(r.appeal, 1, 10),
+      score: clampInt(r.score, 1, 10),
+      exclude: Boolean(r.exclude),
+      excludeReason: reasons.includes(r.exclude_reason) ? r.exclude_reason : "other",
+      note: String(r.note || "").slice(0, 120),
+      provider,
+    };
+    if (!c.exclude) c.excludeReason = "none";
+    return c;
+  };
+
+  // 2a. Cloudflare Workers AI: one photo per call (parallel), JSON guided by the same schema.
+  if (todo.length && provider === "workers-ai") {
+    const itemSchema = SCORE_TOOL.input_schema.properties.results.items;
+    const schema = { ...itemSchema, required: itemSchema.required.filter((k) => k !== "id"), properties: { ...itemSchema.properties } };
+    delete schema.properties.id;
+    await Promise.all(
+      todo.map(async (p) => {
+        try {
+          const r = await workersAiJson(env, {
+            system: SCORE_SYSTEM.replace("Return exactly one result per photo id given.", "Assess the single photo given."),
+            images: [p.image],
+            text: "Assess this photo for Instagram.",
+            schema,
+            maxTokens: 300,
+          });
+          results[p.id] = clean(r);
+          if (kv) ctx.waitUntil(kv.put(cacheKey(p.id), JSON.stringify(results[p.id])));
+        } catch (err) {
+          console.warn("workers-ai score failed", p.id, err.message);
+        }
+      })
+    );
+  }
+
+  // 2b. Claude for the rest
+  if (todo.length && provider === "claude") {
     const content = [];
     todo.forEach((p) => {
       content.push({ type: "text", text: `Photo id: ${p.id}` });
@@ -368,23 +472,8 @@ async function handleScore(request, env, ctx, cors) {
     const wanted = new Set(todo.map((p) => p.id));
     for (const r of out.results || []) {
       if (!r || !wanted.has(r.id)) continue;
-      const clean = {
-        composition: clampInt(r.composition, 1, 10),
-        lighting: clampInt(r.lighting, 1, 10),
-        subject: clampInt(r.subject, 1, 10),
-        appeal: clampInt(r.appeal, 1, 10),
-        score: clampInt(r.score, 1, 10),
-        exclude: Boolean(r.exclude),
-        excludeReason: SCORE_TOOL.input_schema.properties.results.items.properties.exclude_reason.enum.includes(
-          r.exclude_reason
-        )
-          ? r.exclude_reason
-          : "other",
-        note: String(r.note || "").slice(0, 120),
-      };
-      if (!clean.exclude) clean.excludeReason = "none";
-      results[r.id] = clean;
-      if (kv) ctx.waitUntil(kv.put(`score:${SCORE_CACHE_VERSION}:${r.id}`, JSON.stringify(clean)));
+      results[r.id] = clean(r);
+      if (kv) ctx.waitUntil(kv.put(cacheKey(r.id), JSON.stringify(results[r.id])));
     }
   }
 
@@ -479,13 +568,59 @@ ${kind === "reel" ? `Return exactly one result with id "${reelId}".` : "Return e
         : `Write captions for all ${body.photos.length} photos and call record_captions.`,
   });
 
-  const out = await callClaude(env, {
-    model: env.CLAUDE_MODEL_CAPTION || DEFAULT_CAPTION_MODEL,
-    system,
-    content,
-    tool: CAPTION_TOOL,
-    maxTokens: kind === "reel" ? 600 : 300 + 260 * body.photos.length,
-  });
+  const provider = aiProvider(env);
+  if (!provider) throw new HttpError(500, "No AI configured: add ANTHROPIC_API_KEY or the Workers AI binding");
+  let out;
+  if (provider === "claude") {
+    out = await callClaude(env, {
+      model: env.CLAUDE_MODEL_CAPTION || DEFAULT_CAPTION_MODEL,
+      system,
+      content,
+      tool: CAPTION_TOOL,
+      maxTokens: kind === "reel" ? 600 : 300 + 260 * body.photos.length,
+    });
+  } else {
+    // Cloudflare Workers AI: one call per photo (or one call per reel), same rules and schema.
+    const one = {
+      type: "object",
+      properties: { caption: { type: "string" }, hashtags: { type: "array", items: { type: "string" } } },
+      required: ["caption", "hashtags"],
+    };
+    const sys = system.replace(/Return exactly one result[^\n]*/, "Return the caption and hashtags.");
+    const describe = (p) =>
+      [p.date ? `taken ${String(p.date).slice(0, 40)}` : "", p.previous ? `write something different from: "${String(p.previous).slice(0, 300)}"` : ""]
+        .filter(Boolean)
+        .join("; ");
+    out = { results: [] };
+    if (kind === "reel") {
+      const frames = body.photos.slice(0, 4).map((p) => p.image);
+      const text = `These are ${body.photos.length} frames of one reel${body.previous ? `; write something different from: "${String(body.previous).slice(0, 300)}"` : ""}. Write the reel caption.`;
+      let r;
+      try {
+        r = await workersAiJson(env, { system: sys, images: frames, text, schema: one });
+      } catch {
+        r = await workersAiJson(env, { system: sys, images: frames.slice(0, 1), text, schema: one }); // single-image fallback
+      }
+      out.results.push({ id: reelId, ...r });
+    } else {
+      await Promise.all(
+        body.photos.map(async (p) => {
+          try {
+            const extra = describe(p);
+            const r = await workersAiJson(env, {
+              system: sys,
+              images: [p.image],
+              text: `Write the ${kind === "story" ? "story text" : "caption"} for this photo${extra ? ` (${extra})` : ""}.`,
+              schema: one,
+            });
+            out.results.push({ id: p.id, ...r });
+          } catch (err) {
+            console.warn("workers-ai caption failed", p.id, err.message);
+          }
+        })
+      );
+    }
+  }
 
   const wanted = new Set(kind === "reel" ? [reelId] : body.photos.map((p) => p.id));
   const results = {};

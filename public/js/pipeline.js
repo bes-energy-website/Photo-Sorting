@@ -9,7 +9,7 @@ import { analyze } from "./imaging/analyzer.js";
 import { readExif } from "./dates.js";
 import { freeFilterReason, markDuplicates, cameraRuleSources } from "./filters.js";
 import { dateRange, effectiveCounts } from "./settings.js";
-import { api } from "./api.js";
+import { api, getServerConfig } from "./api.js";
 import { getMany, put } from "./store.js";
 import { runPool, chunk, withRetry, blobToBase64, groupKeyFor, isoDay, MONTHS } from "./util.js";
 
@@ -177,9 +177,11 @@ export function photosNeedingScore(s) {
 export async function applyCachedScores(s) {
   const need = photosNeedingScore();
   const cached = await getMany("scores", [...new Set(need.map((p) => p.metrics.phash))]);
+  // Scores are only reused from the same AI provider (Cloudflare AI scores are redone once Claude is set up).
+  const provider = (await getServerConfig().catch(() => ({}))).aiProvider || null;
   for (const p of need) {
     const hit = cached.get(p.metrics.phash);
-    if (hit) applyScore(p, hit);
+    if (hit && (!provider || (hit.provider || "claude") === provider)) applyScore(p, hit);
   }
   return photosNeedingScore(s);
 }

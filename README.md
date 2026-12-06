@@ -80,7 +80,8 @@ worker/
 | Sign-in | App's own email + password at `/login/`; users and sessions in D1 database `photo-sorting` (binding `DB`) | D1 SQLite Database |
 | Photo storage | R2 bucket `photo-sorting-library` (private), binding `LIBRARY`, files under `users/<email>/` | R2 Object Storage |
 | Score cache | KV namespace `photo-sorting-score-cache`, binding `SCORE_CACHE` | Workers KV |
-| Secrets | `ANTHROPIC_API_KEY` (Secret), `SETUP_KEY` (Secret), `GOOGLE_CLIENT_ID` (Text) | Worker > Settings > Variables and Secrets |
+| Secrets | `SETUP_KEY` (Secret), `GOOGLE_CLIENT_ID` (Text), `ANTHROPIC_API_KEY` (Secret, optional) | Worker > Settings > Variables and Secrets |
+| AI | Claude when `ANTHROPIC_API_KEY` is set; otherwise Cloudflare Workers AI (`@cf/meta/llama-4-scout-17b-16e-instruct`, binding `AI`, no key). Scores are cached per provider, so adding a Claude key later re-scores once with Claude | wrangler.toml `[ai]` |
 
 **First account:** add the secret `SETUP_KEY` (any long phrase you keep private) to the Worker, open the site, and choose *Create your account* with that key. The first account is the admin.
 

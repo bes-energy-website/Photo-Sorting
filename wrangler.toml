@@ -2,7 +2,7 @@
 # Deployed by Cloudflare Workers Builds from GitHub (root directory "/", deploy command
 # "npx wrangler deploy"). Secrets and login settings live in the dashboard:
 #   Settings > Variables and Secrets:
-#     ANTHROPIC_API_KEY  (Secret)   Claude API key
+#     ANTHROPIC_API_KEY  (Secret)   Claude API key (optional: without it Cloudflare Workers AI is used)
 #     SETUP_KEY          (Secret)   creates the first account, resets forgotten passwords
 #     GOOGLE_CLIENT_ID   (Text)     Google OAuth Web client ID
 # keep_vars = true stops deploys from wiping those dashboard values.
@@ -24,6 +24,10 @@ run_worker_first = true   # every request passes the sign-in check first
 ALLOWED_ORIGINS = "https://photo-sorting.afsana-mahmud-bes.workers.dev"
 CLAUDE_MODEL_SCORE = "claude-haiku-5-5"
 CLAUDE_MODEL_CAPTION = "claude-sonnet-5-5"
+
+# Cloudflare Workers AI: scoring and captions when ANTHROPIC_API_KEY is not set (no key needed).
+[ai]
+binding = "AI"
 
 # Accounts and sessions.
 [[d1_databases]]
