@@ -78,16 +78,32 @@ export async function pickPhotos(pickerWindow, { onStatus, signal } = {}) {
   const url = `${session.pickerUri.replace(/\/$/, "")}/autoclose`;
   if (pickerWindow && !pickerWindow.closed) pickerWindow.location.href = url;
   else window.open(url, "_blank");
-  onStatus?.("Choose your photos in Google Photos, then press Done.", url);
-
   const interval = parseDuration(session.pollingConfig?.pollInterval, 5000);
-  const timeoutAt = Date.now() + parseDuration(session.pollingConfig?.timeoutIn, 30 * 60 * 1000);
+  // Google closes the picking session after a time limit; selections made after that are lost.
+  const expireAt = session.expireTime ? Date.parse(session.expireTime) : NaN;
+  const timeoutAt = Math.min(
+    Date.now() + parseDuration(session.pollingConfig?.timeoutIn, 30 * 60 * 1000),
+    Number.isFinite(expireAt) ? expireAt : Infinity
+  );
+  const deadline = new Date(timeoutAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  onStatus?.(`Choose up to 500 photos in Google Photos and press Done before ${deadline}.`, url);
+
   let s = session;
   while (!s.mediaItemsSet) {
     if (signal?.aborted) throw new DOMException("Cancelled", "AbortError");
-    if (Date.now() > timeoutAt) throw new Error("Google Photos picker timed out. Please try again.");
+    if (Date.now() > timeoutAt) {
+      throw new Error(
+        "Google closed the picker before Done was pressed, so that selection was lost. Pick again with fewer photos (for example one year or one album at a time, up to 500) and press Done sooner. For a whole library, use Google Takeout instead."
+      );
+    }
     await sleep(interval);
-    s = await api(`/api/gphotos/sessions/${session.id}`, { headers: authHeaders(), signal });
+    try {
+      s = await api(`/api/gphotos/sessions/${session.id}`, { headers: authHeaders(), signal });
+    } catch (err) {
+      if (err.status === 401 || err.status === 403) throw new Error("Google sign-in expired. Tap Connect & pick photos to sign in again.");
+      if (err.status === 404 || err.status === 400) throw new Error("Google closed the picker session. Please pick again, with fewer photos.");
+      throw err;
+    }
   }
 
   onStatus?.("Reading your selection…");
