@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="robots" content="noindex" />
+  <title>Sign in</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; display: flex; align-items: flex-start; justify-content: center;
+      background: #f5f8fb; color: #0b2a45; font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif; padding: 48px 16px; }
+    .card { width: 100%; max-width: 440px; background: #fff; border: 1px solid #dbe3ea; border-radius: 10px; padding: 32px 36px 28px; }
+    h1 { font-size: 2rem; margin: 0 0 20px; letter-spacing: -0.01em; }
+    label { display: block; font-weight: 700; margin: 16px 0 8px; }
+    input { width: 100%; font: inherit; padding: 12px 14px; border: 1px solid #c8d4df; border-radius: 6px; background: #fff; color: inherit; }
+    input:focus { outline: 2px solid #0b2a45; outline-offset: 1px; }
+    button { margin-top: 28px; font: inherit; font-weight: 700; color: #fff; background: #0b2a45; border: 0; border-radius: 6px; padding: 12px 26px; cursor: pointer; }
+    button:disabled { opacity: 0.6; cursor: default; }
+    .links { margin-top: 44px; display: flex; gap: 18px; flex-wrap: wrap; }
+    a { color: #0b4a75; }
+    .msg { margin: 14px 0 0; padding: 10px 12px; border-radius: 6px; font-size: 0.93rem; }
+    .msg.error { background: #fdecec; color: #8a1f1b; }
+    .msg.ok { background: #e8f5ee; color: #17603a; }
+    .hint { font-size: 0.85rem; color: #5a6b7b; margin: 6px 0 0; }
+    form[hidden] { display: none; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <!-- Sign in -->
+    <form id="f-login" autocomplete="on">
+      <h1>Sign in</h1>
+      <label for="l-email">Email</label>
+      <input id="l-email" name="email" type="email" autocomplete="username" required />
+      <label for="l-pass">Password</label>
+      <input id="l-pass" name="password" type="password" autocomplete="current-password" required />
+      <p class="msg" hidden></p>
+      <button type="submit">Sign in</button>
+      <div class="links"><a href="#reset" data-show="f-reset">Forgot your password?</a></div>
+    </form>
+
+    <!-- First-time setup (only when no accounts exist) -->
+    <form id="f-setup" hidden>
+      <h1>Create your account</h1>
+      <label for="s-key">Setup key</label>
+      <input id="s-key" name="setup_key" type="password" autocomplete="off" required />
+      <p class="hint">The SETUP_KEY secret saved in the Cloudflare Worker settings.</p>
+      <label for="s-email">Email</label>
+      <input id="s-email" name="email" type="email" autocomplete="username" required />
+      <label for="s-pass">Password</label>
+      <input id="s-pass" name="password" type="password" autocomplete="new-password" required />
+      <p class="hint">At least 10 characters, with letters and a number.</p>
+      <p class="msg" hidden></p>
+      <button type="submit">Create account</button>
+    </form>
+
+    <!-- Forgot password -->
+    <form id="f-reset" hidden>
+      <h1>Reset password</h1>
+      <label for="r-email">Email</label>
+      <input id="r-email" name="email" type="email" autocomplete="username" required />
+      <label for="r-key">Setup key</label>
+      <input id="r-key" name="setup_key" type="password" autocomplete="off" required />
+      <p class="hint">The SETUP_KEY secret saved in the Cloudflare Worker settings.</p>
+      <label for="r-pass">New password</label>
+      <input id="r-pass" name="password" type="password" autocomplete="new-password" required />
+      <p class="msg" hidden></p>
+      <button type="submit">Set new password</button>
+      <div class="links"><a href="#" data-show="f-login">Back to sign in</a></div>
+    </form>
+
+    <!-- Must change password (first sign-in with a temporary password) -->
+    <form id="f-change" hidden>
+      <h1>Choose a new password</h1>
+      <label for="c-current">Current password</label>
+      <input id="c-current" name="current" type="password" autocomplete="current-password" required />
+      <label for="c-pass">New password</label>
+      <input id="c-pass" name="password" type="password" autocomplete="new-password" required />
+      <p class="hint">At least 10 characters, with letters and a number.</p>
+      <p class="msg" hidden></p>
+      <button type="submit">Save password</button>
+    </form>
+  </main>
+
+  <script>
+    const forms = ["f-login", "f-setup", "f-reset", "f-change"].map((id) => document.getElementById(id));
+    const show = (id) => forms.forEach((f) => (f.hidden = f.id !== id));
+    const params = new URLSearchParams(location.search);
+    const next = (() => {
+      const n = params.get("next") || "/";
+      return n.startsWith("/") && !n.startsWith("//") && !n.startsWith("/login") ? n : "/";
+    })();
+
+    function message(form, text, kind = "error") {
+      const m = form.querySelector(".msg");
+      m.textContent = text;
+      m.className = `msg ${kind}`;
+      m.hidden = !text;
+    }
+
+    async function post(path, data) {
+      const res = await fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(data) });
+      const out = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(out.error || `Something went wrong (${res.status}).`);
+      return out;
+    }
+
+    function bind(form, path, after) {
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const btn = form.querySelector("button");
+        btn.disabled = true;
+        message(form, "");
+        try {
+          const out = await post(path, Object.fromEntries(new FormData(form)));
+          await after(out);
+        } catch (err) {
+          message(form, err.message);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    }
+
+    bind(forms[0], "/api/auth/login", (out) => {
+      if (out.mustChange) {
+        document.getElementById("c-current").value = document.getElementById("l-pass").value;
+        show("f-change");
+      } else location.replace(next);
+    });
+    bind(forms[1], "/api/auth/setup", () => location.replace("/"));
+    bind(forms[2], "/api/auth/reset", () => location.replace(next));
+    bind(forms[3], "/api/auth/password", () => location.replace(next));
+
+    document.addEventListener("click", (e) => {
+      const a = e.target.closest("a[data-show]");
+      if (!a) return;
+      e.preventDefault();
+      show(a.dataset.show);
+    });
+
+    // First run: no accounts yet → show setup. Temporary password → change form.
+    fetch("/api/auth/status")
+      .then((r) => r.json())
+      .then((s) => {
+        if (s.users === 0) show("f-setup");
+        else if (params.get("change") === "1") show("f-change");
+        else if (location.hash === "#reset") show("f-reset");
+      })
+      .catch(() => {});
+  </script>
+</body>
+</html>

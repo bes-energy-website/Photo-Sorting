@@ -31,9 +31,12 @@ export async function api(path, { method = "GET", body, headers = {}, signal, ra
     if (err.name === "AbortError") throw err;
     throw new ApiError(0, `Cannot reach the backend (${apiBase() || "same origin"}). Check config.js and ALLOWED_ORIGINS.`);
   }
-  if (res.status === 401 && !path.startsWith("/api/me")) {
+  if (res.status === 401) {
     const d = await res.clone().json().catch(() => ({}));
-    if (d.error === "Not logged in") throw new ApiError(401, "Your login has expired. Reload the page to log in again.");
+    if (d.error === "Not logged in") {
+      location.href = `/login/?next=${encodeURIComponent(location.pathname)}`;
+      throw new ApiError(401, "Signed out. Please sign in again.");
+    }
   }
   if (raw) {
     if (!res.ok) throw new ApiError(res.status, `Request failed (${res.status})`);

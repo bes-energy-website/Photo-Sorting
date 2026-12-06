@@ -11,32 +11,32 @@
  *   DELETE /api/gphotos/sessions/:id        delete a Picker session
  *   GET    /api/gphotos/media-items         list picked media items (?sessionId=&pageToken=)
  *   GET    /api/gphotos/file                stream a picked photo (?u=<baseUrl>&s=<size>)
- *   GET    /api/me                          the logged-in user (from Cloudflare Access, via the Pages Function)
+ *   /api/auth/*                              sign-in, sign-out, passwords (see access.js)
+ *   GET    /api/me                          the signed-in user
  *   GET    /api/library/list                list the user's saved files (?prefix=&cursor=)
  *   GET    /api/library/file?path=          download one saved file
  *   PUT    /api/library/file?path=          save one file (body = file bytes)
  *   DELETE /api/library/file?path=          delete one saved file
  *
  * Deployment: one Worker serves the static site (public/, via the ASSETS binding) and
- * /api/*. Cloudflare Access protects the whole hostname; /api/* additionally verifies
- * the Access token itself (worker/src/access.js) before trusting the user's email.
+ * /api/*. Sign-in is the app's own email + password (worker/src/access.js, users in D1);
+ * every page except /login/ and every /api/* call needs a signed-in session.
  *
  * Secrets / variables (set in the Cloudflare dashboard or with `wrangler secret put`):
  *   ANTHROPIC_API_KEY   (secret, required)  Claude API key
  *   GOOGLE_CLIENT_ID    (var, required for Google Photos) OAuth 2.0 Web client ID
- *   ACCESS_TEAM_DOMAIN  (var, required in production) e.g. yourteam.cloudflareaccess.com
- *   ACCESS_AUD          (var, required in production) Access application AUD tag
- *   DEV_USER_EMAIL      (var, local dev only) used when ACCESS_AUD is not set
+ *   SETUP_KEY           (secret, required)  creates the first account and resets forgotten passwords
  *   ALLOWED_ORIGINS     (var, optional)     extra origins allowed to call /api (CORS)
  *   APP_ACCESS_CODE     (secret, optional)  if set, the frontend must send it as X-Access-Code
  *   CLAUDE_MODEL_SCORE  (var, optional)     default claude-haiku-5-5
  *   CLAUDE_MODEL_CAPTION(var, optional)     default claude-sonnet-5-5
  * Bindings:
+ *   DB                  (D1, required)      users and sessions
  *   SCORE_CACHE         (KV, optional)      server-side score cache so no photo is scored twice
  *   LIBRARY             (R2, required for "My library") saved photos, per user
  */
 
-import { verifyAccess } from "./access.js";
+import { currentUser, authRoute } from "./access.js";
 
 const ANTHROPIC_URL = "https://api.anthropic.com/v1/messages";
 const ANTHROPIC_VERSION = "2023-06-01";
@@ -64,22 +64,34 @@ export default {
       const url = new URL(request.url);
       const path = url.pathname.replace(/\/+$/, "");
 
-      // Everything that is not /api/* is the static site.
-      if (!path.startsWith("/api/")) {
-        return env.ASSETS ? env.ASSETS.fetch(request) : new Response("Not found", { status: 404 });
-      }
       if (path === "/api/health") return json({ ok: true }, 200, cors);
 
-      // Login: in production every API call must carry a valid Cloudflare Access token.
-      let email = "";
-      if (env.ACCESS_AUD) {
-        email = (await verifyAccess(request, env)) || "";
-        if (!email) return json({ error: "Not logged in" }, 401, cors);
-      } else {
-        email = String(env.DEV_USER_EMAIL || "").toLowerCase();
+      // Block cross-site state changes (cookie-based sign-in): a browser always sends Origin on these.
+      const origin = request.headers.get("Origin");
+      if (request.method !== "GET" && request.method !== "HEAD" && origin && origin !== url.origin) {
+        return json({ error: "Cross-site request blocked" }, 403, cors);
       }
 
-      if (path === "/api/me") return json({ email: email || null, library: Boolean(env.LIBRARY) }, 200, cors);
+      if (path.startsWith("/api/auth/")) return await authRoute(request, env, path);
+
+      const user = await currentUser(request, env);
+      const email = user?.email || "";
+
+      // Pages: everything except /login/ needs a signed-in user.
+      if (!path.startsWith("/api/")) {
+        const isLogin = path === "/login" || path.startsWith("/login/");
+        if (!user && !isLogin) {
+          const next = encodeURIComponent(url.pathname + url.search);
+          return Response.redirect(`${url.origin}/login/?next=${next}`, 302);
+        }
+        if (user && isLogin && !user.mustChange) return Response.redirect(`${url.origin}/`, 302);
+        return env.ASSETS ? env.ASSETS.fetch(request) : new Response("Not found", { status: 404 });
+      }
+      if (!user) return json({ error: "Not logged in" }, 401, cors);
+
+      if (path === "/api/me") {
+        return json({ email: user.email, role: user.role, mustChange: user.mustChange, library: Boolean(env.LIBRARY) }, 200, cors);
+      }
       if (path.startsWith("/api/library/")) return await handleLibrary(request, env, url, path, cors, email);
       if (path === "/api/config" && request.method === "GET") {
         return json(

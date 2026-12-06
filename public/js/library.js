@@ -20,7 +20,10 @@ export async function saveToLibrary(plan, { onProgress, signal } = {}) {
       const body = typeof data === "string" ? new Blob([data], { type: "text/plain" }) : data;
       try {
         const res = await fetch(fileUrl(f.path), { method: "PUT", body, signal });
-        if (res.status === 401) throw new ApiError(401, "Your login has expired. Reload the page to log in again.");
+        if (res.status === 401) {
+          location.href = "/login/";
+          throw new ApiError(401, "Signed out. Please sign in again.");
+        }
         if (!res.ok) throw new ApiError(res.status, `Upload failed (${res.status})`);
       } catch (err) {
         if (err.name === "AbortError" || err.status === 401) throw err;

@@ -4,7 +4,7 @@ A mobile-friendly web app that finds the Instagram-worthy photos from the last 5
 
 - **Live at:** https://photo-sorting.afsana-mahmud-bes.workers.dev (free Cloudflare address, no custom domain)
 - **One Cloudflare Worker** (`photo-sorting`) serves the static site (`public/`) and the API (`/api/*`, code in `worker/`). It is deployed automatically from GitHub on every push to `main`.
-- **Login:** Cloudflare Access. Only listed emails can open the site; they get a one-time code by email.
+- **Login:** the app's own plain email + password sign-in (no third-party login page), accounts in Cloudflare D1, same approach as operations.waysos.com.
 - **Storage:** sorted photos and captions can be saved to Cloudflare R2 (**My library**), in a private folder per login.
 - **Secrets:** only in Cloudflare (never in code).
 
@@ -52,9 +52,10 @@ Reels are exported as numbered 1080 × 1920 frames plus one caption. Load the fr
 ## Repository layout
 
 ```
-wrangler.toml           Production Worker config: site + API, R2/KV bindings, Access settings
+wrangler.toml           Production Worker config: site + API, D1/R2/KV bindings
 public/                 Static site (served by the Worker's ASSETS binding)
   index.html, config.js, _headers, css/, js/
+  login/index.html      plain sign-in page
   js/sources/           gphotos.js (Picker API), files.js (iPhone/device), takeout.js (zip + JSON)
   js/imaging/           core.js (blur, exposure, pHash, crop, colour), analyzer.js + analyze-worker.js
   js/faces.js           on-device face detection, clustering and matching
@@ -64,7 +65,7 @@ public/                 Static site (served by the Worker's ASSETS binding)
   vendor/               exifr, zip.js, heic2any, face-api + models (see THIRD_PARTY_LICENSES.md)
 worker/
   src/index.js          API: Claude scoring/captions, Google Photos relay, library (R2)
-  src/access.js         verifies the Cloudflare Access login token
+  src/access.js         sign-in: accounts, passwords, sessions (D1)
   wrangler.toml         local development only
 ```
 
@@ -76,15 +77,18 @@ worker/
 |---|---|---|
 | Worker | `photo-sorting`, built from GitHub `bes-energy-website/Photo-Sorting`, root `/`, deploy command `npx wrangler deploy` | Workers & Pages > photo-sorting > Settings > Builds |
 | Address | https://photo-sorting.afsana-mahmud-bes.workers.dev | Worker > Domains |
-| Login | Cloudflare Access, scope **All traffic**, policy **Photo Organizer users** (allow: afsanapollobi@gmail.com), 24 h sessions, one-time PIN by email | Worker > Access; Zero Trust > Access controls > Policies |
-| Access team / AUD | `bes-energy.cloudflareaccess.com` / AUD in `wrangler.toml` | Zero Trust > Applications > photo-sorting > Additional settings > AUD tag |
+| Sign-in | App's own email + password at `/login/`; users and sessions in D1 database `photo-sorting` (binding `DB`) | D1 SQLite Database |
 | Photo storage | R2 bucket `photo-sorting-library` (private), binding `LIBRARY`, files under `users/<email>/` | R2 Object Storage |
 | Score cache | KV namespace `photo-sorting-score-cache`, binding `SCORE_CACHE` | Workers KV |
-| Secrets | `ANTHROPIC_API_KEY` (Secret), `GOOGLE_CLIENT_ID` (Text) | Worker > Settings > Variables and Secrets |
+| Secrets | `ANTHROPIC_API_KEY` (Secret), `SETUP_KEY` (Secret), `GOOGLE_CLIENT_ID` (Text) | Worker > Settings > Variables and Secrets |
 
-**To let someone else log in:** Zero Trust > Access controls > Policies > *Photo Organizer users* > add their email. Each person gets their own private library folder.
+**First account:** add the secret `SETUP_KEY` (any long phrase you keep private) to the Worker, open the site, and choose *Create your account* with that key. The first account is the admin.
 
-**Security model:** Access blocks anyone not on the list before they reach the Worker. The Worker also verifies the Access login token itself on every `/api/*` call, so it never trusts an email it hasn't checked. Version preview URLs are switched off (`preview_urls = false`).
+**Forgot password:** *Forgot your password?* on the sign-in page, using the same `SETUP_KEY`.
+
+**Add someone else:** Settings > Account > *Add a user* (admin only) with a temporary password; they pick their own at first sign-in. Each person gets their own private library folder.
+
+**Security model:** every page except `/login/` and every `/api/*` call needs a signed-in session. Passwords are PBKDF2-SHA256 (100,000 rounds, per-user salt); sessions are random tokens in an HttpOnly, Secure, SameSite=Lax cookie, stored hashed, 30 days; 5 wrong passwords lock the account for 15 minutes; cross-site POSTs are rejected. Version preview URLs are switched off (`preview_urls = false`).
 
 ## Google Photos (Picker API) setup
 
@@ -115,8 +119,8 @@ Dates come from each photo's JSON sidecar (`photoTakenTime`), including the newe
 
 ```bash
 cd worker
-cp .dev.vars.example .dev.vars     # put your ANTHROPIC_API_KEY in .dev.vars (never commit it)
-npx wrangler dev                    # site + API on http://localhost:8787, no login, fake user dev@localhost.test
+cp .dev.vars.example .dev.vars     # put ANTHROPIC_API_KEY and SETUP_KEY in .dev.vars (never commit it)
+npx wrangler dev                    # site + API on http://localhost:8787 with a local database
 ```
 
 ---
@@ -137,4 +141,4 @@ npx wrangler dev                    # site + API on http://localhost:8787, no lo
 - **Face matching** loads about 12 MB of models once. It needs faces at least about 40 px tall in a 1280 px image, so tiny background faces are ignored. Very different looks (sunglasses, masks) may form a separate group; tap every group that is you. Speed depends on the device's GPU. In testing without GPU acceleration it took about 2 s per photo; devices with a GPU should be faster, but this hasn't been measured on a phone yet.
 - **Large libraries:** everything stays in the browser tab. Up to a few thousand photos per run is comfortable on a phone; use a desktop for very large Takeout archives.
 - **AI cost:** scoring uses one Claude request per 6 photos, and only for photos in the categories you choose. Captions use one request per 4 photos or per reel.
-- Only people on the Access policy can reach the site or the API, so nobody else can spend your Claude credit.
+- Only signed-in users can reach the site or the API, so nobody else can spend your Claude credit.

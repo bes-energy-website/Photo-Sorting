@@ -3,29 +3,33 @@
 # "npx wrangler deploy"). Secrets and login settings live in the dashboard:
 #   Settings > Variables and Secrets:
 #     ANTHROPIC_API_KEY  (Secret)   Claude API key
+#     SETUP_KEY          (Secret)   creates the first account, resets forgotten passwords
 #     GOOGLE_CLIENT_ID   (Text)     Google OAuth Web client ID
 # keep_vars = true stops deploys from wiping those dashboard values.
-# Login: Cloudflare Access (Worker > Access tab, policy "Photo Organizer users").
+# Sign-in: the app's own email + password (worker/src/access.js), accounts in D1 "photo-sorting".
 
 name = "photo-sorting"
 main = "worker/src/index.js"
 compatibility_date = "2026-12-01"
 workers_dev = true
-preview_urls = false   # version preview URLs would sit outside the Access login
+preview_urls = false
 keep_vars = true
 
 [assets]
 directory = "./public"
 binding = "ASSETS"
-run_worker_first = ["/api/*"]
+run_worker_first = true   # every request passes the sign-in check first
 
 [vars]
-# Cloudflare Access (Zero Trust > Access controls > Applications > "photo-sorting - Cloudflare Workers")
-ACCESS_TEAM_DOMAIN = "bes-energy.cloudflareaccess.com"
-ACCESS_AUD = "376636ba6c8ba776bd74fc2f79017a591d8c3f0753070871f3382c77bc5103d8"
 ALLOWED_ORIGINS = "https://photo-sorting.afsana-mahmud-bes.workers.dev"
 CLAUDE_MODEL_SCORE = "claude-haiku-5-5"
 CLAUDE_MODEL_CAPTION = "claude-sonnet-5-5"
+
+# Accounts and sessions.
+[[d1_databases]]
+binding = "DB"
+database_name = "photo-sorting"
+database_id = "7f921fa2-65ed-4066-94d7-384e55265740"
 
 # Saved photos ("My library"), one folder per logged-in user.
 [[r2_buckets]]

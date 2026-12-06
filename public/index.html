@@ -224,7 +224,21 @@
         <fieldset id="account-fieldset" hidden>
           <legend>Account</legend>
           <p class="hint" id="account-email"></p>
-          <a class="btn ghost small" href="/cdn-cgi/access/logout">Log out</a>
+          <details>
+            <summary>Change password</summary>
+            <label>Current password <input type="password" id="pw-current" autocomplete="current-password" /></label>
+            <label>New password <input type="password" id="pw-new" autocomplete="new-password" /></label>
+            <p class="hint">At least 10 characters, with letters and a number.</p>
+            <button type="button" class="btn ghost small" id="btn-change-pw">Save new password</button>
+          </details>
+          <details id="admin-users" hidden>
+            <summary>Add a user</summary>
+            <label>Email <input type="email" id="nu-email" autocomplete="off" /></label>
+            <label>Temporary password <input type="text" id="nu-pass" autocomplete="off" /></label>
+            <p class="hint">They choose their own password the first time they sign in.</p>
+            <button type="button" class="btn ghost small" id="btn-add-user">Add user</button>
+          </details>
+          <button type="button" class="btn ghost small" id="btn-signout" style="margin-top:10px">Sign out</button>
         </fieldset>
 
         <fieldset>

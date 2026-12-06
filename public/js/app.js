@@ -92,7 +92,12 @@ function endJob() {
 async function checkBackend() {
   try {
     const me = await api("/api/me").catch(() => null);
+    if (me?.mustChange) {
+      location.href = "/login/?change=1";
+      return;
+    }
     if (me?.email) {
+      $("admin-users").hidden = me.role !== "admin";
       $("user-chip").textContent = me.email;
       $("user-chip").hidden = false;
       $("account-email").textContent = `Logged in as ${me.email}`;
@@ -703,6 +708,40 @@ async function openLibrary() {
 }
 
 $("btn-library").addEventListener("click", openLibrary);
+
+/* ---------------- account ---------------- */
+
+async function authPost(path, body) {
+  const res = await fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(out.error || `Request failed (${res.status})`);
+  return out;
+}
+
+$("btn-signout").addEventListener("click", async () => {
+  await fetch("/api/auth/logout", { method: "POST" }).catch(() => {});
+  location.href = "/login/";
+});
+
+$("btn-change-pw").addEventListener("click", async () => {
+  try {
+    await authPost("/api/auth/password", { current: $("pw-current").value, password: $("pw-new").value });
+    $("pw-current").value = $("pw-new").value = "";
+    toast("Password changed.");
+  } catch (err) {
+    toast(err.message, "error");
+  }
+});
+
+$("btn-add-user").addEventListener("click", async () => {
+  try {
+    await authPost("/api/auth/users", { email: $("nu-email").value, password: $("nu-pass").value });
+    toast(`Added ${$("nu-email").value}. Give them the temporary password; they'll choose their own at first sign-in.`, "", 9000);
+    $("nu-email").value = $("nu-pass").value = "";
+  } catch (err) {
+    toast(err.message, "error");
+  }
+});
 $("btn-library-back").addEventListener("click", () => show(returnScreen));
 $("btn-download").addEventListener("click", openDownload);
 
