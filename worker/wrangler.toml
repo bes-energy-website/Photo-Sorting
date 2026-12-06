@@ -1,22 +1,22 @@
-name = "photo-organizer-api"
-main = "src/index.js"
-compatibility_date = "2026-11-01"
+# LOCAL DEVELOPMENT ONLY  (cd worker && npx wrangler dev)
+# Production uses /wrangler.toml at the repository root (deployed by Cloudflare Workers Builds).
+# Here there is no Cloudflare Access, so DEV_USER_EMAIL stands in for the logged-in user.
+# Put ANTHROPIC_API_KEY in worker/.dev.vars (see .dev.vars.example).
 
-# Non-secret configuration. Secrets (ANTHROPIC_API_KEY, APP_ACCESS_CODE) are set with
-#   npx wrangler secret put ANTHROPIC_API_KEY
-# or in the Cloudflare dashboard (Worker > Settings > Variables and Secrets).
+name = "photo-sorting-dev"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+[assets]
+directory = "../public"
+binding = "ASSETS"
+run_worker_first = ["/api/*"]
+
 [vars]
-# Comma-separated list of frontend origins allowed to call this Worker.
-# Example: "https://photo-organizer.pages.dev,http://localhost:8788"
-ALLOWED_ORIGINS = ""
-# OAuth 2.0 Web client ID from Google Cloud Console (not a secret).
-GOOGLE_CLIENT_ID = ""
+DEV_USER_EMAIL = "dev@localhost.test"
 CLAUDE_MODEL_SCORE = "claude-haiku-5-5"
 CLAUDE_MODEL_CAPTION = "claude-sonnet-5-5"
 
-# Optional but recommended: server-side score cache so no photo is ever scored twice.
-# Create it with:  npx wrangler kv namespace create SCORE_CACHE
-# then uncomment and paste the id it prints.
-# [[kv_namespaces]]
-# binding = "SCORE_CACHE"
-# id = "PASTE_KV_NAMESPACE_ID_HERE"
+[[r2_buckets]]
+binding = "LIBRARY"
+bucket_name = "photo-sorting-library-dev"   # local simulated bucket under wrangler dev

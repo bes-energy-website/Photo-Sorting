@@ -1,11 +1,11 @@
 {
-  "name": "photo-organizer-api",
+  "name": "photo-sorting-worker",
   "version": "1.0.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy"
+    "deploy": "wrangler deploy -c ../wrangler.toml"
   },
   "devDependencies": {
     "wrangler": "^4.171.0"

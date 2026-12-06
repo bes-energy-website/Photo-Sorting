@@ -2,8 +2,10 @@
 
 A mobile-friendly web app that finds the Instagram-worthy photos from the last 5 years, sorts them by **Year > Month**, finds the photos **you** are in, then (once you say what you want to make) builds **Posts, Stories and Reels**, edits them to Instagram sizes and writes a caption for each. Nothing is ever posted to Instagram.
 
-- **Frontend:** static site on Cloudflare Pages (`public/`). No build step.
-- **Backend:** Cloudflare Worker (`worker/`) that calls the Claude API and relays Google Photos Picker requests.
+- **Live at:** https://photo-sorting.afsana-mahmud-bes.workers.dev (free Cloudflare address, no custom domain)
+- **One Cloudflare Worker** (`photo-sorting`) serves the static site (`public/`) and the API (`/api/*`, code in `worker/`). It is deployed automatically from GitHub on every push to `main`.
+- **Login:** Cloudflare Access. Only listed emails can open the site; they get a one-time code by email.
+- **Storage:** sorted photos and captions can be saved to Cloudflare R2 (**My library**), in a private folder per login.
 - **Secrets:** only in Cloudflare (never in code).
 
 ---
@@ -22,7 +24,7 @@ A mobile-friendly web app that finds the Instagram-worthy photos from the last 5
 | 8. Selection | Browser | Best photos become posts; stories and reels are filled from the best remaining photos, with vertical shots preferred for 9:16 |
 | 9. Edit | Browser | Smart crop (centred on faces or detail) to 4:5 + 1:1 (posts) and 9:16 (stories/reel frames), plus the same light colour correction on every photo |
 | 10. Captions | Worker → Claude | For everything, one year, one month, or one photo/reel (regenerate any time). Editable |
-| 11. Download | Browser | Zip (any browser, incl. iPhone) or straight into a folder (desktop Chrome/Edge) |
+| 11. Download / save | Browser → R2 | Zip (any browser, incl. iPhone), straight into a folder (desktop Chrome/Edge), or **Save to my library** in Cloudflare |
 
 ### Download layout
 
@@ -50,63 +52,41 @@ Reels are exported as numbered 1080 × 1920 frames plus one caption. Load the fr
 ## Repository layout
 
 ```
-public/                 Cloudflare Pages site (output directory)
+wrangler.toml           Production Worker config: site + API, R2/KV bindings, Access settings
+public/                 Static site (served by the Worker's ASSETS binding)
   index.html, config.js, _headers, css/, js/
   js/sources/           gphotos.js (Picker API), files.js (iPhone/device), takeout.js (zip + JSON)
   js/imaging/           core.js (blur, exposure, pHash, crop, colour), analyzer.js + analyze-worker.js
   js/faces.js           on-device face detection, clustering and matching
   js/pipeline.js        dates → filters → scoring → posts/stories/reels → captions
+  js/library.js         My library (R2): save, browse, download, delete
   js/review.js, download.js, app.js
   vendor/               exifr, zip.js, heic2any, face-api + models (see THIRD_PARTY_LICENSES.md)
-worker/                 Cloudflare Worker
-  src/index.js, wrangler.toml, package.json
+worker/
+  src/index.js          API: Claude scoring/captions, Google Photos relay, library (R2)
+  src/access.js         verifies the Cloudflare Access login token
+  wrangler.toml         local development only
 ```
 
 ---
 
-## Setup
+## Cloudflare setup (current state)
 
-You need a Cloudflare account, an Anthropic API key, and (for Google Photos) a Google Cloud project. Do the steps in this order.
+| Item | Value | Where |
+|---|---|---|
+| Worker | `photo-sorting`, built from GitHub `bes-energy-website/Photo-Sorting`, root `/`, deploy command `npx wrangler deploy` | Workers & Pages > photo-sorting > Settings > Builds |
+| Address | https://photo-sorting.afsana-mahmud-bes.workers.dev | Worker > Domains |
+| Login | Cloudflare Access, scope **All traffic**, policy **Photo Organizer users** (allow: afsanapollobi@gmail.com), 24 h sessions, one-time PIN by email | Worker > Access; Zero Trust > Access controls > Policies |
+| Access team / AUD | `bes-energy.cloudflareaccess.com` / AUD in `wrangler.toml` | Zero Trust > Applications > photo-sorting > Additional settings > AUD tag |
+| Photo storage | R2 bucket `photo-sorting-library` (private), binding `LIBRARY`, files under `users/<email>/` | R2 Object Storage |
+| Score cache | KV namespace `photo-sorting-score-cache`, binding `SCORE_CACHE` | Workers KV |
+| Secrets | `ANTHROPIC_API_KEY` (Secret), `GOOGLE_CLIENT_ID` (Text) | Worker > Settings > Variables and Secrets |
 
-### 1. Deploy the Worker
+**To let someone else log in:** Zero Trust > Access controls > Policies > *Photo Organizer users* > add their email. Each person gets their own private library folder.
 
-```bash
-cd worker
-npm install
-npx wrangler login
+**Security model:** Access blocks anyone not on the list before they reach the Worker. The Worker also verifies the Access login token itself on every `/api/*` call, so it never trusts an email it hasn't checked. Version preview URLs are switched off (`preview_urls = false`).
 
-# Optional but recommended: server-side score cache
-npx wrangler kv namespace create SCORE_CACHE
-#   then paste the printed id into wrangler.toml and uncomment the [[kv_namespaces]] block
-
-# Secrets (never put these in code)
-npx wrangler secret put ANTHROPIC_API_KEY
-npx wrangler secret put APP_ACCESS_CODE      # optional: a passphrase so only you can use the Worker
-
-npx wrangler deploy
-```
-
-Note the URL Wrangler prints, e.g. `https://photo-organizer-api.<your-subdomain>.workers.dev`.
-
-Non-secret settings live in `worker/wrangler.toml` under `[vars]`. `wrangler deploy` overwrites dashboard values with these, so edit them there:
-
-| Variable | Value |
-|---|---|
-| `ALLOWED_ORIGINS` | Your Pages URL(s), comma-separated, e.g. `https://photo-organizer.pages.dev,http://localhost:8788`. Leave empty only for testing |
-| `GOOGLE_CLIENT_ID` | From step 3 |
-| `CLAUDE_MODEL_SCORE` | Default `claude-haiku-5-5` (fast and cheap for bulk scoring) |
-| `CLAUDE_MODEL_CAPTION` | Default `claude-sonnet-5-5` |
-
-Alternatively, connect the repo in **Workers & Pages > Create > Workers > Import a repository** with root directory `worker`, so every push to `main` redeploys. Add the two secrets under the Worker's **Settings > Variables and Secrets**.
-
-### 2. Deploy the site on Cloudflare Pages
-
-1. Edit `public/config.js` and set `apiBase` to the Worker URL from step 1 (no trailing slash). Commit and push.
-2. Cloudflare dashboard > **Workers & Pages > Create > Pages > Connect to Git**, then pick this repository.
-3. Build settings: **Framework preset** None, **Build command** *(empty)*, **Build output directory** `public`.
-4. Deploy. Add the resulting `https://<project>.pages.dev` (and any custom domain) to `ALLOWED_ORIGINS` in `wrangler.toml`, then redeploy the Worker.
-
-### 3. Google Photos (Picker API) setup
+## Google Photos (Picker API) setup
 
 1. Open [Google Cloud Console](https://console.cloud.google.com/) and create (or select) a project.
 2. **APIs & Services > Library**: search **Google Photos Picker API** and click **Enable**.
@@ -116,14 +96,14 @@ Alternatively, connect the repo in **Workers & Pages > Create > Workers > Import
    - **Data access > Add or remove scopes:** add `https://www.googleapis.com/auth/photospicker.mediaitems.readonly`.
 4. **Clients** (APIs & Services > Credentials) > **Create client** > **OAuth client ID**:
    - Application type: **Web application**
-   - **Authorized JavaScript origins:** your Pages URL, e.g. `https://photo-organizer.pages.dev`, any custom domain, and `http://localhost:8788` for local testing.
+   - **Authorized JavaScript origins:** `https://photo-sorting.afsana-mahmud-bes.workers.dev` (and `http://localhost:8787` for local testing).
    - **Authorized redirect URIs:** none needed (the app uses the browser token pop-up).
-5. Copy the **Client ID** (ends in `.apps.googleusercontent.com`) into `GOOGLE_CLIENT_ID` in `worker/wrangler.toml` and run `npx wrangler deploy`.
+5. Copy the **Client ID** (ends in `.apps.googleusercontent.com`) into the Worker: **Settings > Variables and Secrets > Add > Text**, name `GOOGLE_CLIENT_ID`. It takes effect immediately.
 6. To let people other than your test users sign in, publish the app (**Audience > Publish app**). Google may require verification for the Photos scope before that.
 
 Using it: tap **Connect & pick photos** and sign in. The second tap (**Pick photos**) opens Google's picker. Choose photos (up to 2,000 per pick) and press **Done**. Tap again to add more. Picked photos are downloaded at 2560 px, which is enough for every Instagram size, and kept in the browser's storage so export still works after Google's links expire (about 60 minutes). **Clear all** removes them.
 
-### 4. Google Takeout (bulk option)
+## Google Takeout (bulk option)
 
 1. Go to [takeout.google.com](https://takeout.google.com), click **Deselect all**, then select **Google Photos** only.
 2. Choose `.zip`, and a 2 GB or 4 GB part size (larger parts can exhaust phone memory; desktop handles 50 GB).
@@ -131,18 +111,13 @@ Using it: tap **Connect & pick photos** and sign in. The second tap (**Pick phot
 
 Dates come from each photo's JSON sidecar (`photoTakenTime`), including the newer `.supplemental-metadata.json` naming, truncated long names, `(1)` duplicates and `-edited` copies. Photos with no sidecar fall back to EXIF.
 
-### 5. Local development
+## Local development
 
 ```bash
-# terminal 1 – Worker on http://localhost:8787
-cd worker && cp .dev.vars.example .dev.vars   # put your ANTHROPIC_API_KEY in .dev.vars
-npx wrangler dev
-
-# terminal 2 – static site on http://localhost:8788
-cd public && python3 -m http.server 8788
+cd worker
+cp .dev.vars.example .dev.vars     # put your ANTHROPIC_API_KEY in .dev.vars (never commit it)
+npx wrangler dev                    # site + API on http://localhost:8787, no login, fake user dev@localhost.test
 ```
-
-For local use, set `apiBase` in `public/config.js` to `http://localhost:8787`, but don't commit that change.
 
 ---
 
@@ -162,4 +137,4 @@ For local use, set `apiBase` in `public/config.js` to `http://localhost:8787`, b
 - **Face matching** loads about 12 MB of models once. It needs faces at least about 40 px tall in a 1280 px image, so tiny background faces are ignored. Very different looks (sunglasses, masks) may form a separate group; tap every group that is you. Speed depends on the device's GPU. In testing without GPU acceleration it took about 2 s per photo; devices with a GPU should be faster, but this hasn't been measured on a phone yet.
 - **Large libraries:** everything stays in the browser tab. Up to a few thousand photos per run is comfortable on a phone; use a desktop for very large Takeout archives.
 - **AI cost:** scoring uses one Claude request per 6 photos, and only for photos in the categories you choose. Captions use one request per 4 photos or per reel.
-- The site has no login of its own. Set `ALLOWED_ORIGINS` and, for extra safety, `APP_ACCESS_CODE`, so nobody else can spend your Claude credit through the Worker.
+- Only people on the Access policy can reach the site or the API, so nobody else can spend your Claude credit.

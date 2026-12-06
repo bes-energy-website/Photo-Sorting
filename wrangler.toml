@@ -1,0 +1,38 @@
+# One Cloudflare Worker serves the site (public/) and the API (/api/*).
+# Deployed by Cloudflare Workers Builds from GitHub (root directory "/", deploy command
+# "npx wrangler deploy"). Secrets and login settings live in the dashboard:
+#   Settings > Variables and Secrets:
+#     ANTHROPIC_API_KEY  (Secret)   Claude API key
+#     GOOGLE_CLIENT_ID   (Text)     Google OAuth Web client ID
+# keep_vars = true stops deploys from wiping those dashboard values.
+# Login: Cloudflare Access (Worker > Access tab, policy "Photo Organizer users").
+
+name = "photo-sorting"
+main = "worker/src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+preview_urls = false   # version preview URLs would sit outside the Access login
+keep_vars = true
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = ["/api/*"]
+
+[vars]
+# Cloudflare Access (Zero Trust > Access controls > Applications > "photo-sorting - Cloudflare Workers")
+ACCESS_TEAM_DOMAIN = "bes-energy.cloudflareaccess.com"
+ACCESS_AUD = "376636ba6c8ba776bd74fc2f79017a591d8c3f0753070871f3382c77bc5103d8"
+ALLOWED_ORIGINS = "https://photo-sorting.afsana-mahmud-bes.workers.dev"
+CLAUDE_MODEL_SCORE = "claude-haiku-5-5"
+CLAUDE_MODEL_CAPTION = "claude-sonnet-5-5"
+
+# Saved photos ("My library"), one folder per logged-in user.
+[[r2_buckets]]
+binding = "LIBRARY"
+bucket_name = "photo-sorting-library"
+
+# AI score cache so no photo is ever scored twice.
+[[kv_namespaces]]
+binding = "SCORE_CACHE"
+id = "8c1c37d4a3014ad39a754e8939abcda2"

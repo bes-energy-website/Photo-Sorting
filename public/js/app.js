@@ -15,10 +15,14 @@ import { planExport, exportToFolder, exportToZip, triggerDownload, canSaveToFold
 import { clearStore } from "./store.js";
 import { loadModels, scanFaces, tagPeople, descriptorsFromSelfies, loadSavedMe, saveMe, forgetMe, releaseFaces } from "./faces.js";
 import { el, groupLabel } from "./util.js";
+import { saveToLibrary, renderLibrary, zipFiles } from "./library.js";
+import { api } from "./api.js";
 
 const $ = (id) => document.getElementById(id);
 let settings = loadSettings();
 let busy = null; // AbortController of the running job
+let libraryEnabled = false;
+let returnScreen = "import";
 
 /* ------------------------------------------------------------------ */
 /* UI helpers                                                          */
@@ -86,12 +90,18 @@ function endJob() {
 /* ------------------------------------------------------------------ */
 
 async function checkBackend() {
-  const base = window.APP_CONFIG?.apiBase || "";
-  if (/YOUR-SUBDOMAIN/.test(base)) {
-    banner("Setup needed: set <code>apiBase</code> in <code>config.js</code> to your Worker URL (see README). Device and Takeout imports and the free filters still work; AI scoring and captions need the Worker.");
-    return;
-  }
   try {
+    const me = await api("/api/me").catch(() => null);
+    if (me?.email) {
+      $("user-chip").textContent = me.email;
+      $("user-chip").hidden = false;
+      $("account-email").textContent = `Logged in as ${me.email}`;
+      $("account-fieldset").hidden = false;
+      libraryEnabled = Boolean(me.library);
+      $("btn-library").hidden = !libraryEnabled;
+    } else {
+      $("btn-library").hidden = true;
+    }
     const cfg = await getServerConfig();
     const notes = [];
     if (!cfg.aiConfigured) notes.push("the Worker has no <code>ANTHROPIC_API_KEY</code>, so AI scoring and captions are unavailable");
@@ -206,6 +216,7 @@ async function onGoogle() {
 
 async function runOrganize() {
   if (!state.photos.length) return;
+  if (busy) return toast("Please wait for the current task to finish.");
   const signal = startJob();
   progress.start("Organizing your photos", [
     ["dates", "Sorting by date"],
@@ -611,6 +622,7 @@ function openDownload() {
   );
   updatePlan();
   $("btn-save-folder").hidden = !canSaveToFolder();
+  $("btn-save-library").hidden = !libraryEnabled;
   $("download-progress").hidden = true;
   $("download-text").textContent = "";
   $("dlg-download").showModal();
@@ -637,6 +649,17 @@ async function doExport(kind) {
     if (kind === "folder") {
       await exportToFolder(plan, { signal, onProgress });
       $("download-text").textContent = "Saved to the folder you chose.";
+    } else if (kind === "library") {
+      const { failed } = await saveToLibrary(plan, {
+        signal,
+        onProgress: (d, t) => {
+          bar.style.width = `${Math.round((d / t) * 100)}%`;
+          $("download-text").textContent = `Saving ${d} of ${t} files to your library…`;
+        },
+      });
+      $("download-text").textContent = failed
+        ? `Saved, but ${failed} files failed. Try again to retry them (existing files are overwritten, not duplicated).`
+        : "Saved to My library. Open it from the photo icon at the top.";
     } else {
       const blob = await exportToZip(plan, { signal, onProgress });
       const scope = $("download-scope").value;
@@ -654,6 +677,33 @@ async function doExport(kind) {
 $("download-scope").addEventListener("change", updatePlan);
 $("btn-save-zip").addEventListener("click", () => doExport("zip"));
 $("btn-save-folder").addEventListener("click", () => doExport("folder"));
+$("btn-save-library").addEventListener("click", () => doExport("library"));
+
+/* ---------------- library ---------------- */
+
+async function openLibrary() {
+  if (busy) return toast("Please wait for the current task to finish.");
+  const current = [...document.querySelectorAll(".screen")].find((s) => !s.hidden);
+  if (current && current.id !== "screen-library") returnScreen = current.id.replace("screen-", "");
+  show("library");
+  await renderLibrary($("library"), {
+    toast,
+    download: async (paths, name) => {
+      const prog = $("library-progress");
+      try {
+        const blob = await zipFiles(paths, { onProgress: (d, t) => (prog.textContent = `Preparing ${d} of ${t} files…`) });
+        triggerDownload(blob, name);
+        prog.textContent = "";
+      } catch (err) {
+        prog.textContent = "";
+        errorToast(err);
+      }
+    },
+  });
+}
+
+$("btn-library").addEventListener("click", openLibrary);
+$("btn-library-back").addEventListener("click", () => show(returnScreen));
 $("btn-download").addEventListener("click", openDownload);
 
 /* ------------------------------------------------------------------ */

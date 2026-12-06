@@ -11,17 +11,32 @@
  *   DELETE /api/gphotos/sessions/:id        delete a Picker session
  *   GET    /api/gphotos/media-items         list picked media items (?sessionId=&pageToken=)
  *   GET    /api/gphotos/file                stream a picked photo (?u=<baseUrl>&s=<size>)
+ *   GET    /api/me                          the logged-in user (from Cloudflare Access, via the Pages Function)
+ *   GET    /api/library/list                list the user's saved files (?prefix=&cursor=)
+ *   GET    /api/library/file?path=          download one saved file
+ *   PUT    /api/library/file?path=          save one file (body = file bytes)
+ *   DELETE /api/library/file?path=          delete one saved file
+ *
+ * Deployment: one Worker serves the static site (public/, via the ASSETS binding) and
+ * /api/*. Cloudflare Access protects the whole hostname; /api/* additionally verifies
+ * the Access token itself (worker/src/access.js) before trusting the user's email.
  *
  * Secrets / variables (set in the Cloudflare dashboard or with `wrangler secret put`):
  *   ANTHROPIC_API_KEY   (secret, required)  Claude API key
  *   GOOGLE_CLIENT_ID    (var, required for Google Photos) OAuth 2.0 Web client ID
- *   ALLOWED_ORIGINS     (var, recommended)  comma-separated list of allowed frontend origins
+ *   ACCESS_TEAM_DOMAIN  (var, required in production) e.g. yourteam.cloudflareaccess.com
+ *   ACCESS_AUD          (var, required in production) Access application AUD tag
+ *   DEV_USER_EMAIL      (var, local dev only) used when ACCESS_AUD is not set
+ *   ALLOWED_ORIGINS     (var, optional)     extra origins allowed to call /api (CORS)
  *   APP_ACCESS_CODE     (secret, optional)  if set, the frontend must send it as X-Access-Code
  *   CLAUDE_MODEL_SCORE  (var, optional)     default claude-haiku-5-5
  *   CLAUDE_MODEL_CAPTION(var, optional)     default claude-sonnet-5-5
  * Bindings:
  *   SCORE_CACHE         (KV, optional)      server-side score cache so no photo is scored twice
+ *   LIBRARY             (R2, required for "My library") saved photos, per user
  */
+
+import { verifyAccess } from "./access.js";
 
 const ANTHROPIC_URL = "https://api.anthropic.com/v1/messages";
 const ANTHROPIC_VERSION = "2023-06-01";
@@ -49,7 +64,23 @@ export default {
       const url = new URL(request.url);
       const path = url.pathname.replace(/\/+$/, "");
 
+      // Everything that is not /api/* is the static site.
+      if (!path.startsWith("/api/")) {
+        return env.ASSETS ? env.ASSETS.fetch(request) : new Response("Not found", { status: 404 });
+      }
       if (path === "/api/health") return json({ ok: true }, 200, cors);
+
+      // Login: in production every API call must carry a valid Cloudflare Access token.
+      let email = "";
+      if (env.ACCESS_AUD) {
+        email = (await verifyAccess(request, env)) || "";
+        if (!email) return json({ error: "Not logged in" }, 401, cors);
+      } else {
+        email = String(env.DEV_USER_EMAIL || "").toLowerCase();
+      }
+
+      if (path === "/api/me") return json({ email: email || null, library: Boolean(env.LIBRARY) }, 200, cors);
+      if (path.startsWith("/api/library/")) return await handleLibrary(request, env, url, path, cors, email);
       if (path === "/api/config" && request.method === "GET") {
         return json(
           {
@@ -104,7 +135,7 @@ function corsHeaders(request, env) {
     .map((s) => s.trim())
     .filter(Boolean);
   const base = {
-    "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+    "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
     "Access-Control-Allow-Headers": "content-type, authorization, x-access-code",
     "Access-Control-Max-Age": "86400",
     Vary: "Origin",
@@ -182,6 +213,67 @@ function clampInt(v, lo, hi) {
   const n = Math.round(Number(v));
   if (!Number.isFinite(n)) return lo;
   return Math.min(hi, Math.max(lo, n));
+}
+
+/* ------------------------------------------------------------------ */
+/* /api/library – each user's saved photos in R2                       */
+/* ------------------------------------------------------------------ */
+
+const EMAIL_RE = /^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}$/;
+// Year/Month/Format/... paths produced by the frontend, e.g. "2024/07 - July/Posts/x_4x5.jpg"
+const LIB_PATH_RE = /^(?!.*\.\.)[A-Za-z0-9 _\-()./]{1,300}$/;
+const LIB_TYPES = { jpg: "image/jpeg", jpeg: "image/jpeg", txt: "text/plain; charset=utf-8", csv: "text/csv; charset=utf-8" };
+const MAX_LIB_FILE = 25 * 1024 * 1024;
+
+async function handleLibrary(request, env, url, path, cors, email) {
+  if (!env.LIBRARY) throw new HttpError(500, "R2 bucket binding LIBRARY is not configured");
+  if (!email || !EMAIL_RE.test(email)) throw new HttpError(401, "Not logged in");
+  const root = `users/${email}/`;
+
+  if (path === "/api/library/list" && request.method === "GET") {
+    const prefix = url.searchParams.get("prefix") || "";
+    if (prefix && !LIB_PATH_RE.test(prefix)) throw new HttpError(400, "Invalid prefix");
+    const cursor = url.searchParams.get("cursor") || undefined;
+    const res = await env.LIBRARY.list({ prefix: root + prefix, cursor, limit: 1000 });
+    return json(
+      {
+        files: res.objects.map((o) => ({ path: o.key.slice(root.length), size: o.size, uploaded: o.uploaded })),
+        cursor: res.truncated ? res.cursor : null,
+      },
+      200,
+      cors
+    );
+  }
+
+  if (path === "/api/library/file") {
+    const rel = url.searchParams.get("path") || "";
+    if (!LIB_PATH_RE.test(rel) || rel.startsWith("/")) throw new HttpError(400, "Invalid path");
+    const ext = (rel.split(".").pop() || "").toLowerCase();
+    const key = root + rel;
+
+    if (request.method === "GET") {
+      const obj = await env.LIBRARY.get(key);
+      if (!obj) throw new HttpError(404, "Not found");
+      return new Response(obj.body, {
+        status: 200,
+        headers: { ...cors, "content-type": LIB_TYPES[ext] || "application/octet-stream", "cache-control": "private, max-age=3600", etag: obj.httpEtag },
+      });
+    }
+    if (request.method === "PUT") {
+      if (!LIB_TYPES[ext]) throw new HttpError(400, "Only .jpg, .txt and .csv files can be saved");
+      const len = Number(request.headers.get("content-length") || 0);
+      if (len > MAX_LIB_FILE) throw new HttpError(413, "File too large");
+      const body = await request.arrayBuffer();
+      if (body.byteLength > MAX_LIB_FILE) throw new HttpError(413, "File too large");
+      await env.LIBRARY.put(key, body, { httpMetadata: { contentType: LIB_TYPES[ext] } });
+      return json({ ok: true, path: rel, size: body.byteLength }, 200, cors);
+    }
+    if (request.method === "DELETE") {
+      await env.LIBRARY.delete(key);
+      return json({ ok: true }, 200, cors);
+    }
+  }
+  throw new HttpError(404, "Not found");
 }
 
 /* ------------------------------------------------------------------ */

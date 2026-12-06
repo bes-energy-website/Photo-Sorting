@@ -17,6 +17,10 @@
       <span>Photo Organizer</span>
     </div>
     <nav class="top-actions">
+      <span class="user-chip" id="user-chip" hidden></span>
+      <button class="icon-btn" id="btn-library" title="My library" aria-label="My library">
+        <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m3 16 5-5 4 4 3-3 6 6"/><circle cx="15.5" cy="8.5" r="1.5"/></svg>
+      </button>
       <button class="icon-btn" id="btn-home" title="Import" aria-label="Import">
         <svg viewBox="0 0 24 24"><path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v3h16v-3"/></svg>
       </button>
@@ -131,6 +135,18 @@
       </div>
     </section>
 
+    <!-- Library: photos saved in Cloudflare for this login -->
+    <section id="screen-library" class="screen wide" hidden>
+      <div class="review-toolbar">
+        <h1 style="margin:0">My library</h1>
+        <div class="toolbar-actions">
+          <button class="btn ghost" id="btn-library-back">Back</button>
+        </div>
+      </div>
+      <p class="muted" id="library-progress"></p>
+      <div id="library"></div>
+    </section>
+
     <!-- 4. Review -->
     <section id="screen-review" class="screen wide" hidden>
       <div class="review-toolbar">
@@ -205,6 +221,12 @@
           <button type="button" class="btn ghost small" id="btn-forget-me">Forget my face</button>
         </fieldset>
 
+        <fieldset id="account-fieldset" hidden>
+          <legend>Account</legend>
+          <p class="hint" id="account-email"></p>
+          <a class="btn ghost small" href="/cdn-cgi/access/logout">Log out</a>
+        </fieldset>
+
         <fieldset>
           <legend>Backend</legend>
           <label>Access code <input type="password" name="accessCode" autocomplete="off" placeholder="only if your Worker requires one" /></label>
@@ -241,7 +263,8 @@
       </div>
       <footer>
         <button type="button" class="btn ghost" id="btn-save-folder" hidden>Save to folder</button>
-        <button type="button" class="btn primary" id="btn-save-zip">Download .zip</button>
+        <button type="button" class="btn ghost" id="btn-save-zip">Download .zip</button>
+        <button type="button" class="btn primary" id="btn-save-library" hidden>Save to my library</button>
       </footer>
     </form>
   </dialog>
