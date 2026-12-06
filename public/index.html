@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#16283F" />
+  <title>Photo Organizer</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%2316283F'/%3E%3Crect x='14' y='18' width='36' height='28' rx='5' fill='none' stroke='%232FA36B' stroke-width='4'/%3E%3Ccircle cx='32' cy='32' r='7' fill='%232FA36B'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="css/app.css" />
+  <script src="config.js"></script>
+  <script type="module" src="js/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true"></span>
+      <span>Photo Organizer</span>
+    </div>
+    <nav class="top-actions">
+      <button class="icon-btn" id="btn-home" title="Import" aria-label="Import">
+        <svg viewBox="0 0 24 24"><path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v3h16v-3"/></svg>
+      </button>
+      <button class="icon-btn" id="btn-settings" title="Settings" aria-label="Settings">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+      </button>
+    </nav>
+  </header>
+
+  <div id="banner" class="banner" hidden></div>
+
+  <main>
+    <!-- 1. Connect & import -->
+    <section id="screen-import" class="screen">
+      <h1>Find your Instagram-worthy photos</h1>
+      <p class="lead">Import from any of the three sources below. Photos are analysed in your browser; only small previews of the best candidates are sent for AI scoring and captions. Nothing is ever posted.</p>
+
+      <div class="sources">
+        <article class="source-card">
+          <h2>Google Photos</h2>
+          <p>Sign in with Google and pick photos in Google's own picker (up to 2,000 per pick; you can pick again to add more).</p>
+          <button class="btn primary" id="btn-google">Connect &amp; pick photos</button>
+          <p class="source-status" id="status-google"></p>
+        </article>
+
+        <article class="source-card">
+          <h2>iPhone / device photos</h2>
+          <p>On iPhone this opens your Photos library. Select as many photos as you like.</p>
+          <label class="btn primary file-btn">
+            Choose photos
+            <input type="file" id="input-files" accept="image/*" multiple />
+          </label>
+          <label class="btn ghost file-btn desktop-only">
+            Choose a folder
+            <input type="file" id="input-folder" webkitdirectory multiple />
+          </label>
+          <p class="source-status" id="status-device"></p>
+        </article>
+
+        <article class="source-card">
+          <h2>Google Takeout (bulk)</h2>
+          <p>Export Google Photos at <a href="https://takeout.google.com" target="_blank" rel="noopener">takeout.google.com</a>, then select the .zip file(s). Dates come from Takeout's JSON files.</p>
+          <label class="btn primary file-btn">
+            Choose Takeout zip(s)
+            <input type="file" id="input-takeout" accept=".zip,application/zip" multiple />
+          </label>
+          <p class="source-status" id="status-takeout"></p>
+        </article>
+      </div>
+
+      <div class="import-summary" id="import-summary" hidden>
+        <p id="import-counts"></p>
+        <div class="row">
+          <button class="btn ghost" id="btn-clear">Clear all</button>
+          <button class="btn primary big" id="btn-organize">Organize photos</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. Progress -->
+    <section id="screen-progress" class="screen" hidden>
+      <h1 id="progress-title">Working…</h1>
+      <ol class="phases" id="phases"></ol>
+      <div class="progress"><div class="progress-bar" id="progress-bar"></div></div>
+      <p class="muted" id="progress-text"></p>
+      <button class="btn ghost" id="btn-cancel">Cancel</button>
+    </section>
+
+    <!-- 3. Plan: people + what to make (asked after sorting, nothing is made automatically) -->
+    <section id="screen-plan" class="screen" hidden>
+      <h1>Your photos are sorted</h1>
+      <div id="plan-summary"></div>
+
+      <div class="panel">
+        <h2>Who's in your photos?</h2>
+        <p class="muted">Find the photos you are in. Faces are matched on this device only and never uploaded.</p>
+        <div id="people-area"></div>
+      </div>
+
+      <div class="panel">
+        <h2>Which photos should I use?</h2>
+        <label class="check"><input type="checkbox" id="use-me" /> Photos with me <span class="muted" id="cnt-me"></span></label>
+        <label class="check"><input type="checkbox" id="use-none" /> Photos without people (places, food, nature) <span class="muted" id="cnt-none"></span></label>
+        <label class="check"><input type="checkbox" id="use-others" /> Photos of other people only <span class="muted" id="cnt-others"></span></label>
+        <p class="hint" id="scope-hint"></p>
+      </div>
+
+      <div class="panel">
+        <h2>What do you want to make?</h2>
+        <div class="make-row">
+          <label class="check"><input type="checkbox" id="make-posts" /> <b>Posts</b></label>
+          <label class="inline"><input type="number" id="n-posts" min="1" max="30" /> per month</label>
+          <span class="muted">4:5 and 1:1, caption + hashtags</span>
+        </div>
+        <div class="make-row">
+          <label class="check"><input type="checkbox" id="make-stories" /> <b>Stories</b></label>
+          <label class="inline"><input type="number" id="n-stories" min="1" max="30" /> per month</label>
+          <span class="muted">9:16, short text line</span>
+        </div>
+        <div class="make-row">
+          <label class="check"><input type="checkbox" id="make-reels" /> <b>Reels</b></label>
+          <label class="inline"><input type="number" id="n-reels" min="1" max="5" /> per month</label>
+          <label class="inline"><input type="number" id="n-frames" min="3" max="10" /> photos each</label>
+          <span class="muted">9:16 frames + one caption</span>
+        </div>
+      </div>
+
+      <p class="muted" id="plan-cost"></p>
+      <div class="row">
+        <button class="btn ghost" id="btn-plan-back">Back to import</button>
+        <button class="btn primary big" id="btn-build">Build my selection</button>
+      </div>
+    </section>
+
+    <!-- 4. Review -->
+    <section id="screen-review" class="screen wide" hidden>
+      <div class="review-toolbar">
+        <div class="tabs" role="tablist" id="format-tabs">
+          <button role="tab" data-format="all" class="active">All</button>
+          <button role="tab" data-format="post">Posts</button>
+          <button role="tab" data-format="story">Stories</button>
+          <button role="tab" data-format="reel">Reels</button>
+        </div>
+        <div class="toolbar-actions">
+          <label class="crop-toggle"><span>Post crop</span>
+            <select id="post-crop"><option value="45">4:5</option><option value="11">1:1</option></select>
+          </label>
+          <button class="btn ghost" id="btn-change-plan">Change plan</button>
+          <button class="btn ghost" id="btn-captions-all">Captions for all</button>
+          <button class="btn primary" id="btn-download">Download</button>
+        </div>
+      </div>
+      <p class="muted" id="review-stats"></p>
+      <div id="review"></div>
+    </section>
+  </main>
+
+  <!-- Settings -->
+  <dialog id="dlg-settings" class="sheet">
+    <form method="dialog" id="settings-form">
+      <header><h2>Settings</h2><button class="icon-btn" value="cancel" aria-label="Close">✕</button></header>
+      <div class="sheet-body">
+        <fieldset>
+          <legend>Date range</legend>
+          <div class="quick-years">
+            <button type="button" data-years="1">1 yr</button>
+            <button type="button" data-years="3">3 yrs</button>
+            <button type="button" data-years="5">5 yrs</button>
+            <button type="button" data-years="10">10 yrs</button>
+          </div>
+          <div class="grid2">
+            <label>From <input type="date" name="fromDate" /></label>
+            <label>To <input type="date" name="toDate" placeholder="today" /></label>
+          </div>
+          <label class="check"><input type="checkbox" name="includeUnsorted" /> Include undated photos ("Unsorted")</label>
+        </fieldset>
+
+        <fieldset>
+          <legend>Captions</legend>
+          <label>Tone <input type="text" name="tone" maxlength="120" /></label>
+          <div class="grid2">
+            <label>Language <input type="text" name="language" maxlength="40" /></label>
+            <label>Hashtags per post <input type="number" name="hashtagCount" min="0" max="30" /></label>
+          </div>
+          <label>Always include hashtags <input type="text" name="alwaysHashtags" placeholder="#yourtag #another" /></label>
+          <label>About the account (optional) <textarea name="accountNote" rows="2" maxlength="400" placeholder="e.g. Vancouver-based, outdoors and food"></textarea></label>
+          <label class="check"><input type="checkbox" name="emoji" /> Allow emoji</label>
+        </fieldset>
+
+        <details>
+          <summary>Advanced filters</summary>
+          <div class="grid2">
+            <label>Min width (px) <input type="number" name="minWidth" min="320" max="4000" /></label>
+            <label>Blur threshold <input type="number" name="blurThreshold" min="0" max="2000" /></label>
+            <label>Too dark below (0–255) <input type="number" name="darkMean" min="0" max="128" /></label>
+            <label>Overexposed above (0–255) <input type="number" name="brightMean" min="128" max="255" /></label>
+            <label>Near-duplicate distance (0–20) <input type="number" name="dupDistance" min="0" max="20" /></label>
+          </div>
+          <label class="check"><input type="checkbox" name="requireCameraExif" /> Remove images without camera data (saved from other apps)</label>
+          <p class="hint">Higher blur threshold = stricter. Raise the duplicate distance to merge more similar shots.</p>
+        </details>
+
+        <fieldset>
+          <legend>Face matching</legend>
+          <label class="check"><input type="checkbox" name="rememberMe" /> Remember my face on this device (stored only in this browser)</label>
+          <button type="button" class="btn ghost small" id="btn-forget-me">Forget my face</button>
+        </fieldset>
+
+        <fieldset>
+          <legend>Backend</legend>
+          <label>Access code <input type="password" name="accessCode" autocomplete="off" placeholder="only if your Worker requires one" /></label>
+        </fieldset>
+      </div>
+      <footer>
+        <button type="button" class="btn ghost" id="btn-reset-settings">Reset defaults</button>
+        <button class="btn primary" value="save">Save</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Swap / add photo -->
+  <dialog id="dlg-swap" class="sheet">
+    <form method="dialog">
+      <header><h2 id="swap-title">Swap photo</h2><button class="icon-btn" value="cancel" aria-label="Close">✕</button></header>
+      <div class="sheet-body">
+        <label class="check"><input type="checkbox" id="swap-show-filtered" /> Show photos removed by filters</label>
+        <div class="swap-grid" id="swap-grid"></div>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Download -->
+  <dialog id="dlg-download" class="sheet">
+    <form method="dialog">
+      <header><h2>Download</h2><button class="icon-btn" value="cancel" aria-label="Close">✕</button></header>
+      <div class="sheet-body">
+        <label>What to download <select id="download-scope"></select></label>
+        <p class="muted" id="download-plan"></p>
+        <p class="hint">Files are saved as <code>Year / MM - Month / Posts · Stories · Reels</code>, each photo with a .txt caption, plus a <code>captions.csv</code> index.</p>
+        <div class="progress" hidden id="download-progress"><div class="progress-bar" id="download-bar"></div></div>
+        <p class="muted" id="download-text"></p>
+      </div>
+      <footer>
+        <button type="button" class="btn ghost" id="btn-save-folder" hidden>Save to folder</button>
+        <button type="button" class="btn primary" id="btn-save-zip">Download .zip</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+</body>
+</html>
