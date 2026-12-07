@@ -8,7 +8,8 @@ import { ZipWriter, BlobWriter, BlobReader, TextReader, configure } from "../ven
 import { render } from "./imaging/analyzer.js";
 import { THEME, effectiveRecipe } from "./imaging/core.js";
 import { state, groupsInOrder, selected, reelFrames, fileStem, gridPhotos } from "./pipeline.js";
-import { CATEGORIES, WEIGHTS } from "./sorter.js";
+import { CATEGORIES, WEIGHTS, sceneLabel } from "./sorter.js";
+import { ensureEdit } from "./feed.js";
 import { groupFolder, groupLabel, runPool, isoDay } from "./util.js";
 
 configure({ useWebWorkers: false });
@@ -30,6 +31,7 @@ function jobFor(p, outputs) {
 
 // Render the edited outputs for one photo from its full-resolution source.
 async function renderPhoto(p, outputs) {
+  await ensureEdit(p); // same Step 2 numbers as the preview
   return render(await p.getBlob(), jobFor(p, outputs));
 }
 
@@ -41,13 +43,14 @@ function themeJson(entries) {
       created: new Date().toISOString(),
       recipe: THEME.recipe,
       filterStrength,
-      autoAdjustRules: {
-        darkPhoto: "mean brightness < 105: exposure up to +1.0 EV and shadows up to +45 extra, toward the set",
-        brightPhoto: "mean > 160 or >6% clipped highlights: highlights pulled down",
-        blueSkyOrSea: "blue > 22% of the frame: blue saturation x0.92 (x0.86 above 45%), no vibrance on blues",
-        sunset: "gold + red > 16%: temperature +4 not applied, gold kept",
-        skinProtection: "vibrance and saturation are never applied to orange/red hues (0-45° and 345-360°)",
-      },
+      pipeline: [
+        "1. Classify scene (indoor / outdoor daylight / outdoor sunset / night) and subject. The label never picks a different filter.",
+        "2. Normalise: white balance to neutral daylight (sunset kept warm only when confidently a sunset), exposure so the face (or the scene) reaches a common target, shadows up to +25 / highlights up to -18, local shadow lift for faces in shadow and silhouettes",
+        "3. Locked recipe on every photo, with skin protection (no saturation on orange/red), blue control on very blue photos, green control on neon-green foliage",
+        "4. Crop 4:5 (1080x1350) or 9:16 (1080x1920), faces and bodies kept, border if they cannot fit",
+        "5. Export sRGB JPEG quality 92; preview and export use the same code",
+      ],
+      targets: { faceLuminance: 140, sceneLuminance: 118, note: "0-255 sRGB, before the recipe's own +0.20 exposure" },
       export: { size: "1080x1350 (4:5)", format: "JPEG, sRGB, quality 92", carousel: "every slide 4:5", grid: "profile grid shows the centre 3:4" },
       scoring: { weights: WEIGHTS },
       photos: entries,
@@ -55,6 +58,11 @@ function themeJson(entries) {
     null,
     2
   ) + "\n";
+}
+
+async function themeFile(entries) {
+  await Promise.all(entries.map(([p]) => ensureEdit(p)));
+  return themeJson(entries.map(([p, file, extra]) => photoEntry(p, file, extra)));
 }
 
 function photoEntry(p, file, extra = {}) {
@@ -67,7 +75,8 @@ function photoEntry(p, file, extra = {}) {
     score: p.sort?.score ?? null,
     lowThemeFit: Boolean(p.sort?.lowFit),
     crop: p.crop ? { mode: p.crop.mode, rect: p.crop.mode === "crop" ? roundRect(p.crop.rect) : null, manual: Boolean(p.crop.manual) } : null,
-    autoAdjust: p.adjust?.notes || [],
+    scene: sceneLabel(p.sort?.scene),
+    editReport: p.adjust?.report || [],
     settingsUsed: e,
     ...extra,
   };
@@ -87,13 +96,13 @@ function planGrid() {
       row.forEach((p, i) => {
         const path = `Batch ${pad2(b + 1)}/Carousel ${r + 1}/${pad2(i + 1)}-${fileStem(p)}.jpg`;
         files.push({ path, make: async () => (await renderPhoto(p, ["post45"])).post45 });
-        entries.push(photoEntry(p, path, { batch: b + 1, carousel: r + 1, slide: i + 1, gridPosition: r * 3 + i + 1 }));
+        entries.push([p, path, { batch: b + 1, carousel: r + 1, slide: i + 1, gridPosition: r * 3 + i + 1 }]);
         photoCount++;
       });
     }
   }
-  files.push({ path: "theme.json", make: async () => themeJson(entries) });
-  return { files, photoCount, groups: [] };
+  files.push({ path: "theme.json", make: () => themeFile(entries) });
+  return { files, photoCount, groups: [], photos: entries.map(([p]) => p) };
 }
 
 /** By month (stories and reels too). */
@@ -107,13 +116,13 @@ function planMonths(scope) {
     for (const p of selected(g, "post")) {
       const path = `${folder}/Posts/${fileStem(p)}_4x5.jpg`;
       files.push({ path, make: async () => (await renderPhoto(p, ["post45"])).post45 });
-      entries.push(photoEntry(p, path));
+      entries.push([p, path]);
       photoCount++;
     }
     for (const p of selected(g, "story")) {
       const path = `${folder}/Stories/${fileStem(p)}_9x16.jpg`;
       files.push({ path, make: async () => (await renderPhoto(p, ["story"])).story });
-      entries.push(photoEntry(p, path));
+      entries.push([p, path]);
       photoCount++;
     }
     const reels = [...state.reels.values()].filter((r) => r.group === g && reelFrames(r.id).length);
@@ -121,13 +130,13 @@ function planMonths(scope) {
       reelFrames(r.id).forEach((p, i) => {
         const path = `${folder}/Reels/Reel ${ri + 1}/${pad2(i + 1)}-${fileStem(p)}_9x16.jpg`;
         files.push({ path, make: async () => (await renderPhoto(p, ["story"])).story });
-        entries.push(photoEntry(p, path));
+        entries.push([p, path]);
         photoCount++;
       });
     });
   }
-  files.push({ path: "theme.json", make: async () => themeJson(entries) });
-  return { files, photoCount, groups: groups.map(groupLabel) };
+  files.push({ path: "theme.json", make: () => themeFile(entries) });
+  return { files, photoCount, groups: groups.map(groupLabel), photos: [...new Set(entries.map(([p]) => p))] };
 }
 
 /** Build the list of files to write (lazy blobs). scope: "grid" | "all" | "<year>" | "unsorted". */

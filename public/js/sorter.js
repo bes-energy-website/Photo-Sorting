@@ -1,7 +1,15 @@
 // Sorting engine (all on this device): classify, score 0-100, diversity, batches of 9,
 // carousels of 3, and trips. Pure functions over photo records; no network.
 
-import { hamming, themeFit, themeAdjust, planCrop } from "./imaging/core.js";
+import { hamming, themeFit, planCrop } from "./imaging/core.js";
+
+export const SCENES = {
+  indoor: "Indoor",
+  daylight: "Outdoor daylight",
+  sunset: "Outdoor sunset",
+  night: "Night",
+  outdoor: "Outdoor",
+};
 
 export const CATEGORIES = {
   portrait: { label: "Portrait of her", short: "Her" },
@@ -28,9 +36,45 @@ function isSilhouette(m) {
   return m.darkFrac >= 0.22 && backlit;
 }
 
-function isSunset(m) {
-  const c = m.colors;
-  return Boolean(c) && c.gold + c.red >= 0.16 && c.blue < 0.25;
+/**
+ * Local hour the photo was taken, only from the camera's EXIF clock (Takeout and Google
+ * times are UTC, so a Bangladesh photo would read 13 hours off in Vancouver).
+ */
+function takenHour(p) {
+  return Number.isInteger(p.exifHour) ? p.exifHour : null;
+}
+
+/**
+ * Step 1 — scene type from what is in the frame: indoor / outdoor daylight / outdoor sunset / night.
+ *  - Sunset only with an orange-gold top of frame (the sky), outdoors, and — when the camera
+ *    time is known — between 16:00 and 21:59. An indoor photo is never sunset.
+ *  - Not sure: "outdoor" (low confidence); no sunset handling is applied then.
+ * Returns { type, confident }.
+ */
+export function classifyScene(p) {
+  const m = p.metrics;
+  const c = m.colors || {};
+  const hour = takenHour(p);
+  const sky = c.skyTop >= 0.06 || (c.lumTop >= 175 && c.grey >= 0.35);
+  const outdoorCues = (sky ? 1 : 0) + (c.green >= 0.15 ? 1 : 0) + (c.lumTop >= 160 ? 1 : 0) + (c.warmTop >= 0.08 ? 1 : 0);
+  const indoorCues = (c.lumTop < 140 && !sky ? 1 : 0) + (c.green < 0.05 ? 1 : 0) + (m.mean < 120 && c.skyTop < 0.02 ? 1 : 0);
+  if (indoorCues >= 2 && outdoorCues === 0) {
+    // Night outdoors (dark sky, a few bright lights, nobody close to the camera); otherwise a dark interior.
+    const lights = m.brightFrac >= 0.01 && m.mean < 60 && c.lumTop < 70 && !personBoxes(p).length;
+    if (lights && (hour == null || hour >= 19 || hour < 6)) return { type: "night", confident: hour != null };
+    return { type: "indoor", confident: indoorCues === 3 };
+  }
+  const goldSky = c.warmTop >= 0.08 && c.lumTop >= c.lumBottom - 10;
+  const sunsetHour = hour == null || (hour >= 16 && hour <= 21);
+  if (goldSky && sunsetHour && outdoorCues >= 1) return { type: "sunset", confident: hour != null && c.warmTop >= 0.12 };
+  if (outdoorCues >= 1) return { type: "daylight", confident: outdoorCues >= 2 };
+  if (indoorCues >= 2) return { type: "indoor", confident: false };
+  return { type: "outdoor", confident: false };
+}
+
+export function sceneLabel(scene) {
+  if (!scene) return "";
+  return SCENES[scene.confident ? scene.type : scene.type === "indoor" ? "indoor" : "outdoor"] || "Outdoor";
 }
 
 /**
@@ -43,7 +87,7 @@ export function sceneTags(p) {
   const tags = new Set();
   if (!c) return tags;
   if (isSilhouette(m)) tags.add("silhouette");
-  if (isSunset(m)) tags.add("sunset");
+  if (p.sort?.scene?.type === "sunset" || (c.warmTop >= 0.08 && c.gold + c.red >= 0.16)) tags.add("sunset");
   if (m.mean < 95 && c.green >= 0.12) tags.add("dark-forest");
   else if (m.mean < 80) tags.add("dark");
   if (c.sand >= 0.1 && c.blue >= 0.1) tags.add("beach");
@@ -55,8 +99,17 @@ export function sceneTags(p) {
 
 /* ---------------- faces ---------------- */
 
+/** Every person in the photo: recognisable faces plus small / uncertain detections. */
+export function personBoxes(p) {
+  const out = (p.faces || []).map((f) => f.box);
+  for (const b of p.personBoxes || []) {
+    if (!out.some((o) => Math.abs(o.x - b.x) < o.w && Math.abs(o.y - b.y) < o.h)) out.push(b);
+  }
+  return out;
+}
+
 function significantFaces(p) {
-  const faces = (p.faces || []).filter((f) => area(f.box) >= 0.0015);
+  const faces = personBoxes(p).map((box) => ({ box })).filter((f) => area(f.box) >= 0.0004);
   if (!faces.length) return [];
   const biggest = Math.max(...faces.map((f) => area(f.box)));
   return faces.filter((f) => area(f.box) >= biggest * 0.25);
@@ -74,24 +127,24 @@ export function classify(p, hasMe) {
   const m = p.metrics;
   const c = m.colors || {};
   const faces = significantFaces(p);
-  const largest = faces.length ? Math.max(...faces.map((f) => area(f.box))) : 0;
-  const her = faces.length && (!hasMe || p.people === "me");
+  // A photo with a person in it is a portrait, never a landscape or a sunset.
+  if (faces.length) {
+    const largest = Math.max(...faces.map((f) => area(f.box)));
+    const others = faces.filter((f) => area(f.box) >= largest * 0.25).length;
+    return others >= 2 ? "friends" : "portrait";
+  }
+  const scene = p.sort?.scene || classifyScene(p);
+  if (scene.type !== "indoor" && (isSilhouette(m) || (scene.type === "sunset" && scene.confident))) return "sunset";
   const sky = Math.max(c.blue || 0, c.skyTop || 0);
-
-  if ((isSunset(m) || isSilhouette(m)) && largest < 0.02) return "sunset";
-  if (her && largest >= 0.006) return faces.length >= 2 ? "friends" : "portrait";
-  if (faces.length >= 2 && largest >= 0.006) return "friends";
-
   const s = m.subject || { x0: 0.2, x1: 0.8, y0: 0.2, y1: 0.8 };
   const subjArea = (s.x1 - s.x0) * (s.y1 - s.y0);
   // Action: a small, compact subject against open sky or water (skydiving, parachute, boat, gondola cabin).
-  if (sky >= 0.3 && subjArea < 0.2) return "action";
+  if (scene.type !== "indoor" && sky >= 0.3 && subjArea < 0.2) return "action";
   // Close-up: shallow depth of field (one region far sharper than the rest) or a small subject with no sky.
   const tiles = [...(m.tiles || [])].sort((a, b) => b - a);
   const median = tiles.length ? tiles[Math.floor(tiles.length / 2)] : 0;
   const dof = median > 0 ? tiles[0] / median : 1;
   if ((dof > 8 && subjArea < 0.35) || (sky < 0.05 && subjArea < 0.12)) return "closeup";
-  if (her) return "portrait"; // her face, but small: still a photo of her
   return "landscape";
 }
 
@@ -150,9 +203,11 @@ export function sortPhotos(pool, { hasMe = false, compareWith = pool } = {}) {
       if (d < nearest) nearest = d;
       if (nearest <= 8) break;
     }
+    p.sort = { ...(p.sort || {}), scene: classifyScene(p) };
     const category = classify(p, hasMe);
     const parts = scoreParts(p, { favourite: Boolean(p.favorite), nearestHamming: nearest });
     p.sort = {
+      scene: p.sort.scene,
       category,
       score: totalScore(parts),
       parts,
@@ -160,7 +215,7 @@ export function sortPhotos(pool, { hasMe = false, compareWith = pool } = {}) {
       themeFit: parts.theme,
       lowFit: parts.theme < LOW_THEME_FIT,
     };
-    p.adjust = themeAdjust(p.metrics);
+    p.adjust = null; // Step 2 numbers are measured from the pixels when the photo is first shown or exported
     if (!p.crop?.manual) p.crop = autoCrop(p);
   });
 }
@@ -168,7 +223,7 @@ export function sortPhotos(pool, { hasMe = false, compareWith = pool } = {}) {
 /** Smart crop plan for a photo (normalised to its oriented image). */
 export function autoCrop(p) {
   const m = p.metrics;
-  const plan = planCrop(m.width, m.height, { faces: p.faces || [], subject: m.subject, category: p.sort?.category });
+  const plan = planCrop(m.width, m.height, { faces: personBoxes(p).map((box) => ({ box })), subject: m.subject, category: p.sort?.category });
   return { ...plan, manual: false };
 }
 

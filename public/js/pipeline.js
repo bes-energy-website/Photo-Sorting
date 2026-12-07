@@ -101,6 +101,7 @@ export async function organize(settings, { onPhase, onProgress, signal } = {}) {
           const ex = await readExif(blob);
           p.camera = ex.make || ex.model ? { make: ex.make, model: ex.model } : null;
           p.hasExifDate = Boolean(ex.date);
+          p.exifHour = ex.date ? ex.date.getHours() : null;
           if (!p.gps) p.gps = ex.gps;
           p.metaChecked = true;
         }

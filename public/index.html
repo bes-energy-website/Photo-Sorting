@@ -275,6 +275,7 @@
       <div class="sheet-body">
         <label>What to download <select id="download-scope"></select></label>
         <p class="muted" id="download-plan"></p>
+        <div id="download-check" class="download-check"></div>
         <p class="hint" id="download-hint"></p>
         <div class="progress" hidden id="download-progress"><div class="progress-bar" id="download-bar"></div></div>
         <p class="muted" id="download-text"></p>
@@ -290,7 +291,7 @@
   <!-- Crop check (4:5) -->
   <dialog id="dlg-crop" class="sheet">
     <form method="dialog">
-      <header><h2>Crop check · 4:5</h2><button class="icon-btn" value="cancel" aria-label="Close">✕</button></header>
+      <header><h2>Photo · Before / After · crop 4:5</h2><button class="icon-btn" value="cancel" aria-label="Close">✕</button></header>
       <div class="sheet-body">
         <div class="crop-stage" id="crop-stage">
           <img id="crop-img" alt="" />
@@ -304,7 +305,14 @@
           <button type="button" data-mode="white">White border</button>
         </div>
         <p class="muted" id="crop-reason"></p>
-        <div class="crop-preview"><div><small>Export (4:5)</small><img id="crop-out" alt="" /></div><div><small>In the grid (3:4)</small><div class="frame r34"><img id="crop-grid" alt="" /></div></div></div>
+        <div class="crop-preview">
+          <div>
+            <small>Before ◀ ▶ After (export, 4:5)</small>
+            <div class="compare"><img id="crop-before" alt="Before" /><img id="crop-out" class="after" alt="After" /></div>
+            <input type="range" id="crop-wipe" min="0" max="100" value="100" aria-label="Before / After" />
+          </div>
+          <div><small>In the grid (3:4)</small><div class="frame r34"><img id="crop-grid" alt="" /></div></div>
+        </div>
         <label>Category <select id="crop-category"></select></label>
         <p class="muted" id="crop-notes"></p>
       </div>

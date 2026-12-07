@@ -277,7 +277,7 @@ function paletteWeight(h) {
  * Fractions are of all (sampled) pixels.
  */
 export function colorStats({ data, width, height }) {
-  let n = 0, blue = 0, skyTop = 0, green = 0, gold = 0, red = 0, sand = 0, skin = 0, purple = 0, grey = 0;
+  let n = 0, blue = 0, skyTop = 0, warmTop = 0, green = 0, gold = 0, red = 0, sand = 0, skin = 0, purple = 0, grey = 0;
   let rgS = 0, rgS2 = 0, ybS = 0, ybS2 = 0;
   let palW = 0, palHit = 0, satSum = 0;
   const lumGrid = new Float64Array(16), lumCnt = new Float64Array(16);
@@ -297,8 +297,9 @@ export function colorStats({ data, width, height }) {
       if (s < 0.12) grey++;
       if (h >= 185 && h < 250 && s > 0.22 && v > 0.35) {
         blue++;
-        if (y < topLimit) skyTop++;
+        if (y < topLimit && v > 0.55) skyTop++; // sky is bright; a blue sofa or dress usually is not
       }
+      if (y < topLimit && (h < 58 || h >= 340) && s > 0.4 && v > 0.55) warmTop++; // orange / gold sky
       if (h >= 70 && h < 160 && s > 0.22 && v > 0.12) green++;
       if (h >= 28 && h < 58 && s > 0.45 && v > 0.45) gold++;
       if ((h < 28 || h >= 340) && s > 0.5 && v > 0.4) red++;
@@ -327,6 +328,7 @@ export function colorStats({ data, width, height }) {
   return {
     blue: f(blue),
     skyTop: f(skyTop),
+    warmTop: f(warmTop),
     green: f(green),
     gold: f(gold),
     red: f(red),
@@ -429,47 +431,186 @@ export const THEME = {
   recipe: { temp: 4, exposure: 0.2, contrast: 10, highlights: -18, shadows: 25, whites: 10, vibrance: 15, saturation: 5, clarity: 8 },
 };
 
+// Normalisation targets (Step 2). Fixed, so every batch is pulled to the same brightness.
+export const NORM = {
+  faceTarget: 140, // face luminance (0-255, sRGB) before the recipe; about 155-165 after it
+  sceneTarget: 128, // centre-weighted luminance for photos without a face
+  evMin: -0.7,
+  evMinFace: -1.2,
+  evMax: 1.6,
+};
+
+const srgbToLin = (x) => (x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4));
+const linToSrgb = (x) => (x <= 0.0031308 ? x * 12.92 : 1.055 * Math.pow(x, 1 / 2.4) - 0.055);
+const LIN = Float32Array.from({ length: 256 }, (_, v) => srgbToLin(v / 255));
+const lumaLin = (r, g, b) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+function isSkin(r, g, b) {
+  const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+  const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+  const y = 0.299 * r + 0.587 * g + 0.114 * b;
+  return y > 70 && cb > 77 && cb < 127 && cr > 135 && cr < 173; // dark warm-brown walls are not skin
+}
+
 /**
- * Per-photo auto-adjust. Only the four corrections the theme allows; the style itself
- * never changes:
- *  - dark photo: lift shadows / exposure toward the set's brightness
- *  - very bright or blue photo: pull highlights down, and blue saturation slightly down
- *  - sunset: no extra warmth, gold/orange are not boosted
- *  - skin tones: orange/red are never saturated (applies to every photo, see applyTheme)
- * @param m photo metrics from analyzeBitmap
+ * Step 2 — per-photo normalisation, measured on the whole photo (small preview).
+ * Brings every photo to the same white balance and brightness before the locked recipe.
+ * It never changes the colour style.
+ *  - White balance: near-neutral pixels (skin excluded) are made neutral = daylight balance.
+ *    Kept light on a confident sunset (the gold is the point) and on night shots.
+ *  - Exposure: the face (or, without a face, the centre-weighted scene) to a common target,
+ *    limited so it does not clip highlights; what the limit holds back becomes a local
+ *    shadow lift (dark subject / face in shadow / silhouette).
+ *  - Shadows up to +25 and highlights up to -18 on top of the recipe, only as far as needed.
+ *  - Blue and neon-green saturation control.
+ * @param img ImageData of the whole photo (any size; ~512 px is enough)
+ * @param opts { faces: [{x,y,w,h}] normalised, scene: {type, confident} }
  */
-export function themeAdjust(m) {
-  const c = m.colors || {};
-  const mean = m.mean ?? 128;
-  const adj = { exposure: 0, shadows: 0, highlights: 0, blueSat: 1, tempOff: false, notes: [] };
-  if (mean < 105) {
-    adj.exposure = +Math.min(1, Math.max(0, Math.log2(115 / Math.max(mean, 20)) * 0.7)).toFixed(2);
-    adj.shadows = Math.round(Math.min(45, (105 - mean) * 0.75));
-    adj.notes.push("dark photo: shadows and exposure lifted");
+export function computeEdit(img, { faces = [], scene = null } = {}) {
+  const { data, width, height } = img;
+  const n = width * height;
+  const sunset = scene?.type === "sunset" && scene.confident;
+  const night = scene?.type === "night";
+
+  // --- white balance ---
+  // The light's colour is read from the "should be neutral" parts of the frame: skin, blue
+  // sky / sea, foliage and strongly coloured objects (a red dress, a blue sofa) are left out,
+  // so they are never "corrected" away. Pixels that are nearly grey count three times.
+  let wr = 0, wg = 0, wbl = 0, wn = 0, greenSatSum = 0, greenN = 0, blueSatSum = 0, blueN = 0;
+  for (let p = 0; p < data.length; p += 4) {
+    const r = data[p], g = data[p + 1], b = data[p + 2];
+    const [h, sat, v] = hsv(r, g, b);
+    if (h >= 70 && h < 160 && sat > 0.25 && v > 0.15) {
+      greenSatSum += sat;
+      greenN++;
+    }
+    if (h >= 185 && h < 250 && sat > 0.22 && v > 0.2) {
+      blueSatSum += sat;
+      blueN++;
+    }
+    if (v < 0.1 || v > 0.98 || sat > 0.6 || isSkin(r, g, b)) continue;
+    if (h >= 170 && h < 255 && sat > 0.15 && v > 0.45) continue; // sky / sea
+    if (h >= 70 && h < 170 && sat > 0.25) continue; // foliage
+    const w = sat < 0.2 ? 3 : 1;
+    wr += w * LIN[r]; wg += w * LIN[g]; wbl += w * LIN[b]; wn += w;
   }
-  const bright = mean > 160 || (m.brightFrac || 0) > 0.06;
-  if (bright) {
-    adj.highlights = -Math.round(Math.min(30, Math.max(8, (mean - 150) * 0.4 + (m.brightFrac || 0) * 120)));
-    adj.notes.push("bright photo: highlights pulled down");
+  const wbStrength = sunset ? 0 : night ? 0.5 : 0.8;
+  let gr = 1, gb = 1;
+  if (wn > n * 0.08 && wbStrength) {
+    gr = clamp(Math.pow(wg / Math.max(wr, 1e-4), wbStrength), 0.8, 1.25);
+    gb = clamp(Math.pow(wg / Math.max(wbl, 1e-4), wbStrength), 0.8, 1.35);
   }
-  if ((c.blue || 0) > 0.22) {
-    adj.blueSat = c.blue > 0.45 ? 0.86 : 0.92;
-    if (!bright) adj.highlights = Math.min(adj.highlights, -8);
-    adj.notes.push("blue sky/sea: blue saturation down slightly");
+  const wb = [gr, 1, gb];
+
+  // --- exposure reference (after white balance) ---
+  const boxes = faces.filter((f) => f.w * f.h > 0.0004);
+  let sum = 0, cnt = 0;
+  for (const f of boxes) {
+    const x0 = Math.floor((f.x + f.w * 0.25) * width), x1 = Math.ceil((f.x + f.w * 0.75) * width);
+    const y0 = Math.floor((f.y + f.h * 0.3) * height), y1 = Math.ceil((f.y + f.h * 0.8) * height);
+    for (let y = Math.max(0, y0); y < Math.min(height, y1); y++)
+      for (let x = Math.max(0, x0); x < Math.min(width, x1); x++) {
+        const p = (y * width + x) * 4;
+        sum += lumaLin(LIN[data[p]] * gr, LIN[data[p + 1]], LIN[data[p + 2]] * gb);
+        cnt++;
+      }
   }
-  if ((c.gold || 0) + (c.red || 0) > 0.16) {
-    adj.tempOff = true;
-    adj.notes.push("sunset: gold kept, no extra warmth");
+  const hasFace = cnt > 20;
+  let refLin, targetLin;
+  if (hasFace) {
+    refLin = sum / cnt;
+    targetLin = srgbToLin(NORM.faceTarget / 255);
+  } else {
+    // Centre-weighted mean (centre counts double).
+    let s2 = 0, w2 = 0;
+    for (let y = 0; y < height; y++)
+      for (let x = 0; x < width; x++) {
+        const p = (y * width + x) * 4;
+        const w = Math.abs(x / width - 0.5) < 0.25 && Math.abs(y / height - 0.5) < 0.25 ? 2 : 1;
+        s2 += w * lumaLin(LIN[data[p]] * gr, LIN[data[p + 1]], LIN[data[p + 2]] * gb);
+        w2 += w;
+      }
+    refLin = s2 / w2;
+    targetLin = srgbToLin(NORM.sceneTarget / 255);
   }
+  // Faces may be pulled down further than scenes (an over-bright face is the most visible mismatch).
+  const evNeed = clamp(Math.log2(targetLin / Math.max(refLin, 1e-4)), hasFace ? NORM.evMinFace : NORM.evMin, NORM.evMax);
+
+  // Do not let the exposure push more than 3% of the frame into clipping; hold back the rest.
+  const recipeGain = Math.pow(2, THEME.recipe.exposure);
+  const clipFrac = (ev) => {
+    const k = Math.pow(2, ev) * recipeGain;
+    let c = 0;
+    for (let p = 0; p < data.length; p += 16) if (Math.max(LIN[data[p]] * gr, LIN[data[p + 1]], LIN[data[p + 2]] * gb) * k > 1.15) c++;
+    return c / (data.length / 16);
+  };
+  const baseClip = clipFrac(0);
+  // Areas already clipped by the camera (pure white / blown table or sky).
+  let camClip = 0;
+  for (let p = 0; p < data.length; p += 4) if (data[p] >= 252 && data[p + 1] >= 252) camClip++;
+  camClip /= n;
+  let ev = evNeed;
+  while (ev > 0 && clipFrac(ev) > Math.max(0.03, baseClip + 0.01)) ev = +(ev - 0.1).toFixed(2);
+  ev = Math.max(ev, Math.min(evNeed, 0)); // darkening is never held back
+  const heldBack = Math.max(0, evNeed - ev);
+
+  // --- tones after exposure ---
+  const k = Math.pow(2, ev);
+  let dark = 0, bright = 0;
+  for (let p = 0; p < data.length; p += 4) {
+    const y = linToSrgb(Math.min(1, lumaLin(LIN[data[p]] * gr, LIN[data[p + 1]], LIN[data[p + 2]] * gb) * k)) * 255;
+    if (y < 50) dark++;
+    if (y > 235) bright++;
+  }
+  const darkFrac = dark / n, brightFrac = bright / n;
+  const shadows = Math.round(25 * clamp(darkFrac / 0.25, 0, 1));
+  const highlights = -Math.round(18 * clamp(brightFrac / 0.05, 0, 1));
+  // Local shadow lift (0-1): face/subject still in shadow after the held-back exposure,
+  // or a large dark area (silhouette, dark interior).
+  const lift = +clamp(Math.max(heldBack / 1.2, (darkFrac - 0.15) * 2), 0, 1).toFixed(2);
+
+  // Blue control: a lot of blue, or very saturated blue (sky, sea, a blue sofa), is calmed so it
+  // never outshines her. Green control: neon foliage is calmed the same way.
+  const blueFrac = blueN / n, blueS = blueN ? blueSatSum / blueN : 0;
+  const blueSat = blueFrac > 0.12 ? (blueS > 0.6 ? 0.75 : blueFrac > 0.22 ? 0.88 : 1) : 1;
+  const greenFrac = greenN / n, greenSat = greenN ? greenSatSum / greenN : 0;
+  const neonGreen = greenFrac > 0.15 ? (greenSat > 0.6 ? 0.74 : greenSat > 0.45 ? 0.86 : 1) : 1;
+
+  // Highlight recovery: when the camera clipped > 2% of the frame, pull highlights a further
+  // -18 and roll pure white down to light grey so it does not read as a blown hole.
+  const recover = camClip > 0.02;
+  const adj = { wb, ev: +ev.toFixed(2), shadows, highlights: recover ? highlights - 18 : highlights, lift, blueSat, greenSat: neonGreen, tempOff: sunset, recover };
+  adj.report = editReport(adj);
+  adj.notes = adj.report;
   return adj;
 }
 
-/** The effective slider values for a photo (recipe + its auto-adjust). */
+/** Human-readable list of what is applied to the photo (normalisation + recipe). */
+export function editReport(adj) {
+  const e = effectiveRecipe(adj);
+  const out = [];
+  const [gr, , gb] = adj.wb || [1, 1, 1];
+  const shift = gb - gr; // >0: yellow/orange cast removed, <0: blue cast removed
+  if (Math.abs(shift) >= 0.03) out.push(`WB: ${shift > 0 ? "yellow" : "blue"} cast −${Math.round(Math.abs(shift) * 100)}%`);
+  out.push(`Exposure ${e.exposure >= 0 ? "+" : ""}${e.exposure.toFixed(2)}`);
+  out.push(`Shadows +${e.shadows}`);
+  out.push(`Highlights ${e.highlights}`);
+  if (adj.lift) out.push(`Shadow lift ${Math.round(adj.lift * 100)}%`);
+  if (adj.recover) out.push("Clipped highlights recovered");
+  out.push(`Temp +${e.temp}`);
+  out.push(`Contrast +${e.contrast} · Whites +${e.whites} · Vibrance +${e.vibrance} · Sat +${e.saturation} · Clarity +${e.clarity}`);
+  if (adj.blueSat < 1) out.push(`Blue −${Math.round((1 - adj.blueSat) * 100)}%`);
+  if (adj.greenSat < 1) out.push(`Green −${Math.round((1 - adj.greenSat) * 100)}%`);
+  return out;
+}
+
+/** The effective slider values for a photo (recipe + its normalisation). */
 export function effectiveRecipe(adj) {
   const r = THEME.recipe;
   return {
     temp: adj?.tempOff ? 0 : r.temp,
-    exposure: +(r.exposure + (adj?.exposure || 0)).toFixed(2),
+    exposure: +(r.exposure + (adj?.ev || 0)).toFixed(2),
     contrast: r.contrast,
     highlights: r.highlights + (adj?.highlights || 0),
     shadows: r.shadows + (adj?.shadows || 0),
@@ -478,35 +619,34 @@ export function effectiveRecipe(adj) {
     saturation: r.saturation,
     clarity: r.clarity,
     blueSaturation: adj?.blueSat ?? 1,
+    greenSaturation: adj?.greenSat ?? 1,
+    whiteBalance: (adj?.wb || [1, 1, 1]).map((v) => +v.toFixed(3)),
+    shadowLift: adj?.lift || 0,
+    whiteCap: adj?.recover ? 238 : 250,
   };
 }
 
-const srgbToLin = (x) => (x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4));
-const linToSrgb = (x) => (x <= 0.0031308 ? x * 12.92 : 1.055 * Math.pow(x, 1 / 2.4) - 0.055);
 // Bell-shaped tone weights, peak 1: shadows at 0.25, highlights at 0.75, whites near 0.86.
 const wShadow = (x) => x * (1 - x) ** 3 * (256 / 27);
 const wHigh = (x) => x ** 3 * (1 - x) * (256 / 27);
 const wWhite = (x) => (x ** 6 * (1 - x)) / 0.0567;
 
-/** Tone LUT (0-255 -> 0-255) for the effective recipe. */
-function toneLut(e) {
+/** Per-channel LUT: white balance + temp + exposure (linear light, soft shoulder) + tone curve. */
+function channelLut(e, gain) {
   const lut = new Float32Array(256);
-  const gain = Math.pow(2, e.exposure);
   const k = (e.contrast / 100) * 3;
   for (let v = 0; v < 256; v++) {
-    // Exposure in linear light with a soft shoulder so highlights roll off instead of clipping.
-    let lin = srgbToLin(v / 255) * gain;
+    let lin = LIN[v] * gain;
     if (lin > 0.8) lin = 0.8 + 0.2 * (1 - Math.exp(-(lin - 0.8) / 0.2));
     let x = linToSrgb(Math.min(1, lin));
-    x = x + k * x * (1 - x) * (2 * x - 1); // contrast S-curve, end points fixed
+    x = x + k * x * (1 - x) * (2 * x - 1);
     x = x + (e.shadows / 100) * 0.25 * wShadow(x);
     x = x + (e.highlights / 100) * 0.25 * wHigh(x);
     x = x + (e.whites / 100) * 0.25 * wWhite(x);
-    lut[v] = Math.min(255, Math.max(0, x * 255));
+    lut[v] = Math.min(e.whiteCap ?? 250, Math.max(0, x * 255)); // never pure 255: blown areas keep a hint of tone
   }
   return lut;
 }
-
 /** Box blur of a Float32 luminance plane (two box passes ~ gaussian). */
 function blurPlane(src, w, h, r) {
   const a = Float32Array.from(src);
@@ -541,15 +681,18 @@ function warmProtect(h) {
   if (h > 330) return (h - 330) / 15;
   return 0;
 }
-function blueWeight(h) {
-  if (h >= 185 && h <= 245) return 1;
-  if (h > 165 && h < 185) return (h - 165) / 20;
-  if (h > 245 && h < 265) return (265 - h) / 20;
+function band(h, a, b, soft = 20) {
+  if (h >= a && h <= b) return 1;
+  if (h > a - soft && h < a) return (h - (a - soft)) / soft;
+  if (h > b && h < b + soft) return (b + soft - h) / soft;
   return 0;
 }
 
 /**
- * Apply the Bright Travel Diary recipe (+ the photo's auto-adjust) in place.
+ * Steps 2 + 3 for one frame, in place: normalisation (white balance, exposure, local shadow
+ * lift) then the locked Bright Travel Diary recipe. The same function draws the on-screen
+ * preview and the downloaded file.
+ * @param adj from computeEdit (null = recipe only)
  * @param strength 0-1 blend with the original (the UI allows 0.7-1.0)
  */
 export function applyTheme(imageData, adj, strength = 1) {
@@ -557,31 +700,67 @@ export function applyTheme(imageData, adj, strength = 1) {
   const d = imageData.data;
   const w = imageData.width, h = imageData.height;
   const orig = strength < 1 ? new Uint8ClampedArray(d) : null;
-  const lut = toneLut(e);
-  const gr = 1 + e.temp * 0.003, gb = 1 - e.temp * 0.004;
+  const expGain = Math.pow(2, e.exposure);
+  const [wr, , wbb] = e.whiteBalance;
+  const lutR = channelLut(e, expGain * wr * (1 + e.temp * 0.003));
+  const lutG = channelLut(e, expGain);
+  const lutB = channelLut(e, expGain * wbb * (1 - e.temp * 0.004));
   const sat = e.saturation / 100, vib = e.vibrance / 100;
   const n = w * h;
   const Y = new Float32Array(n);
   for (let i = 0, p = 0; i < n; i++, p += 4) {
-    let r = lut[Math.min(255, Math.round(d[p] * gr))];
-    let g = lut[d[p + 1]];
-    let b = lut[Math.round(d[p + 2] * gb)];
-    // Vibrance + saturation, never on orange/red (skin, sunset gold); blues get the blue factor only.
+    const r0 = d[p], g0 = d[p + 1], b0 = d[p + 2];
+    d[p] = lutR[r0];
+    d[p + 1] = lutG[g0];
+    d[p + 2] = lutB[b0];
+    // Camera-clipped pixels have no real colour information left, so white balance would tint
+    // them (a blown yellow table turning olive). Keep their original colour at the new brightness.
+    const mx = Math.max(r0, g0, b0);
+    if (mx >= 248) {
+      const y0 = 0.299 * r0 + 0.587 * g0 + 0.114 * b0 || 1;
+      // Brightness: just under the clip point (light, not grey), so a bright yellow stays yellow.
+      const y1 = Math.max(0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2], y0 * 0.94);
+      const w = Math.min(1, (mx - 247) / 6);
+      d[p] += w * ((r0 * y1) / y0 - d[p]);
+      d[p + 1] += w * ((g0 * y1) / y0 - d[p + 1]);
+      d[p + 2] += w * ((b0 * y1) / y0 - d[p + 2]);
+    }
+    Y[i] = 0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2];
+  }
+  const radius = Math.max(2, Math.round(Math.min(w, h) * 0.02));
+  // Local shadow lift: dark regions (by their blurred brightness) are brightened, up to
+  // 3.6x at full lift, bright regions are untouched. Lifts a face in shadow or a silhouette
+  // without blowing the sky.
+  if (e.shadowLift > 0) {
+    const big = blurPlane(Y, w, h, Math.max(3, Math.round(Math.min(w, h) * 0.04)));
+    for (let i = 0, p = 0; i < n; i++, p += 4) {
+      const m = Math.max(0, 1 - big[i] / 120);
+      if (!m) continue;
+      const g = 1 + e.shadowLift * 2.6 * m * m;
+      d[p] = Math.min(250, d[p] * g);
+      d[p + 1] = Math.min(250, d[p + 1] * g);
+      d[p + 2] = Math.min(250, d[p + 2] * g);
+      Y[i] = 0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2];
+    }
+  }
+  // Vibrance + saturation, never on orange/red (skin); blue and neon green controlled.
+  for (let i = 0, p = 0; i < n; i++, p += 4) {
+    const r = d[p], g = d[p + 1], b = d[p + 2];
     const [hh, s] = hsv(r, g, b);
-    const y = 0.299 * r + 0.587 * g + 0.114 * b;
+    const y = Y[i];
     const protect = warmProtect(hh);
-    const bw = blueWeight(hh);
-    let boost = (sat + vib * (1 - s)) * (1 - protect) * (1 - bw);
-    boost = 1 + boost;
+    const bw = band(hh, 185, 245);
+    const gw = band(hh, 75, 150);
+    let boost = 1 + (sat + vib * (1 - s)) * (1 - protect) * (1 - bw);
     if (bw) boost *= 1 - bw * (1 - e.blueSaturation);
+    if (gw && e.greenSaturation < 1) boost *= 1 - gw * (1 - e.greenSaturation);
     d[p] = y + (r - y) * boost;
     d[p + 1] = y + (g - y) * boost;
     d[p + 2] = y + (b - y) * boost;
     Y[i] = 0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2];
   }
-  // Clarity: mid-tone local contrast (large-radius unsharp mask on luminance).
+  // Clarity: mid-tone local contrast.
   if (e.clarity) {
-    const radius = Math.max(2, Math.round(Math.min(w, h) * 0.02));
     const blur = blurPlane(Y, w, h, radius);
     const amt = (e.clarity / 100) * 0.8;
     for (let i = 0, p = 0; i < n; i++, p += 4) {

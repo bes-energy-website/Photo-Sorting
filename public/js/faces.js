@@ -65,13 +65,15 @@ export async function detectFaces(blob, { withCrops = false } = {}) {
   await loadModels();
   const canvas = await toCanvas(blob);
   const res = await faceapi
-    .detectAllFaces(canvas, new faceapi.SsdMobilenetv1Options({ minConfidence: 0.5 }))
+    .detectAllFaces(canvas, new faceapi.SsdMobilenetv1Options({ minConfidence: 0.35 }))
     .withFaceLandmarks()
     .withFaceDescriptors();
   const faces = [];
+  const people = []; // every detected face, incl. small / uncertain ones: used only to know a person is in the photo
   for (const r of res) {
     const b = r.detection.box;
-    if (b.width < MIN_FACE_PX || b.height < MIN_FACE_PX) continue;
+    if (b.width >= 14 && b.height >= 14) people.push({ x: b.x / canvas.width, y: b.y / canvas.height, w: b.width / canvas.width, h: b.height / canvas.height, score: +r.detection.score.toFixed(2) });
+    if (r.detection.score < 0.5 || b.width < MIN_FACE_PX || b.height < MIN_FACE_PX) continue;
     faces.push({
       descriptor: r.descriptor,
       box: { x: b.x / canvas.width, y: b.y / canvas.height, w: b.width / canvas.width, h: b.height / canvas.height },
@@ -79,7 +81,7 @@ export async function detectFaces(blob, { withCrops = false } = {}) {
       crop: withCrops ? faceCrop(canvas, b) : null,
     });
   }
-  return { faces, totalDetections: res.length };
+  return { faces, people, totalDetections: res.length };
 }
 
 const dist = (a, b) => faceapi.euclideanDistance(a, b);
@@ -104,8 +106,9 @@ export async function scanFaces(photos, { onProgress, signal } = {}) {
     async (p) => {
       if (p.faces) return; // already scanned
       try {
-        const { faces } = await detectFaces(await p.getAnalysisBlob(), { withCrops: true });
+        const { faces, people } = await detectFaces(await p.getAnalysisBlob(), { withCrops: true });
         p.faces = faces;
+        p.personBoxes = people;
         p.faceCount = faces.length;
         if (faces.length) refocus(p, faces);
       } catch (err) {

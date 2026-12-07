@@ -5,10 +5,11 @@
 //  All / Posts / Stories / Reels: the Year > Month view.
 
 import { state, groupsInOrder, selected, reelFrames, photosInGroup, gridPhotos } from "./pipeline.js";
-import { CATEGORIES, gridWarnings, tripLabel, slotType } from "./sorter.js";
+import { CATEGORIES, gridWarnings, tripLabel, slotType, sceneLabel } from "./sorter.js";
 import { REASONS } from "./filters.js";
 import { el, groupLabel, fmtDate } from "./util.js";
 import { editedThumb } from "./feed.js";
+import { editReport } from "./imaging/core.js";
 
 const FORMAT_LABEL = { post: "Posts", story: "Stories", reel: "Reels" };
 const SLOT_HINT = { P: "Her", L: "Landscape", D: "Close-up / action" };
@@ -16,23 +17,26 @@ const SLOT_HINT = { P: "Her", L: "Landscape", D: "Close-up / action" };
 export function createReview(root, handlers) {
   const view = { filter: "grid", strength: 1, before: false, selected: -1 };
 
-  function thumbInto(img, p) {
+  function thumbInto(img, p, reportEl = null) {
     editedThumb(p, { strength: view.strength, before: view.before }).then((u) => {
       if (u) img.src = u;
+      if (reportEl) reportEl.textContent = view.before ? "Before: original, no edits" : p.adjust ? editReport(p.adjust).join(" · ") : "";
     });
   }
 
+  const label = (p) => `${CATEGORIES[p.sort?.category]?.short || ""}${p.sort?.scene ? ` · ${sceneLabel(p.sort.scene)}` : ""}`;
+
   function badges(f, p) {
     if (p.sort) {
-      f.append(el("span", { class: "badge" }, CATEGORIES[p.sort.category]?.short || ""));
+      f.append(el("span", { class: "badge" }, label(p)));
       f.append(el("span", { class: "badge right" }, String(p.sort.score)));
     }
     if (p.status === "rejected") f.append(el("span", { class: "badge right warn" }, REASONS[p.rejectReason] || "Filtered"));
   }
 
-  function frame(p, ratioClass = "", { lowBadge = true } = {}) {
+  function frame(p, ratioClass = "", { lowBadge = true, reportEl = null } = {}) {
     const img = el("img", { src: p.thumbUrl, alt: p.name, loading: "lazy", decoding: "async" });
-    thumbInto(img, p);
+    thumbInto(img, p, reportEl);
     const f = el("div", { class: `frame ${ratioClass}` }, img);
     badges(f, p);
     if (lowBadge && p.sort?.lowFit) f.append(el("span", { class: "badge low" }, "Low theme fit"));
@@ -51,7 +55,8 @@ export function createReview(root, handlers) {
         el("div", { class: "frame r34" }, el("span", { class: "slot-hint" }, `Empty · wants ${SLOT_HINT[slotType(i)]}`))
       );
     }
-    const f = frame(p, "r34", { lowBadge: false });
+    const report = el("p", { class: "edit-report" }, "Editing…");
+    const f = frame(p, "r34", { lowBadge: false, reportEl: report });
     f.append(el("span", { class: "badge pos" }, `C${r}·${String(slide).padStart(2, "0")}`));
     const notes = [];
     if (p.sort?.lowFit) notes.push("Low theme fit");
@@ -70,6 +75,7 @@ export function createReview(root, handlers) {
           p.crop?.mode && p.crop.mode !== "crop" ? `${p.crop.mode === "white" ? "White" : "Blur"} border${p.crop.reason ? `: ${p.crop.reason}` : ""}` : "",
           warnings.get(p.key) || "",
           p.sort?.lowFit ? "Low theme fit: colours clash with the Bright Travel Diary palette" : "",
+          p.sort?.scene ? `Scene: ${sceneLabel(p.sort.scene)}${p.sort.scene.confident ? "" : " (not certain: no scene-specific adjustment)"}` : "",
         ].filter(Boolean).join("\n"),
         ondragstart: (e) => {
           e.dataTransfer.setData("text/plain", String(i));
@@ -83,10 +89,11 @@ export function createReview(root, handlers) {
         "div",
         { class: "tile-actions" },
         el("button", { type: "button", class: `btn ghost small${p.favorite ? " on" : ""}`, title: "Favourite (adds to the score)", onclick: () => handlers.onFavorite(p) }, "♥"),
-        el("button", { type: "button", class: "btn ghost small", title: "Crop check", onclick: () => handlers.onCrop(p) }, "Crop"),
+        el("button", { type: "button", class: "btn ghost small", title: "Before/After, crop and category", onclick: () => handlers.onCrop(p) }, "Edit"),
         el("button", { type: "button", class: "btn ghost small", title: "Move to the next batch", onclick: () => handlers.onGridNext(i) }, "Next ⤵"),
         el("button", { type: "button", class: "btn ghost small danger", title: "Remove (the slot is refilled)", onclick: () => handlers.onGridRemove(i) }, "✕")
-      )
+      ),
+      report
     );
     return tile;
   }
@@ -151,7 +158,7 @@ export function createReview(root, handlers) {
             "div",
             { class: "month-actions" },
             el("button", { type: "button", class: `btn ghost small${sel.favorite ? " on" : ""}`, onclick: clear(() => handlers.onFavorite(sel)) }, "♥ Favourite"),
-            el("button", { type: "button", class: "btn ghost small", onclick: clear(() => handlers.onCrop(sel)) }, "Crop"),
+            el("button", { type: "button", class: "btn ghost small", onclick: clear(() => handlers.onCrop(sel)) }, "Edit / crop"),
             el("button", { type: "button", class: "btn ghost small", onclick: clear(() => handlers.onGridNext(i)) }, "Next batch"),
             el("button", { type: "button", class: "btn ghost small danger", onclick: clear(() => handlers.onGridRemove(i)) }, "Remove"),
             el("button", { type: "button", class: "btn ghost small", onclick: clear(render) }, "Cancel")

@@ -32,6 +32,7 @@ export async function importFiles(fileList, { onProgress, signal } = {}) {
         camera: ex.make || ex.model ? { make: ex.make, model: ex.model } : null,
         metaChecked: true,
         hasExifDate: Boolean(ex.date),
+        exifHour: ex.date ? ex.date.getHours() : null,
         gps: ex.gps,
         getBlob: async () => file,
         getAnalysisBlob: async () => file,

@@ -9,9 +9,9 @@ import {
   state, addPhotos, clearAll, organize, sortCandidates, assignFormats, buildGrid, gridSwap, gridToNextBatch, gridRemove,
   gridAddBatch, gridPool, removeFromSelection, swap, placeInto, changeFormat, swapCandidates, summary, photosInGroup, inScope,
 } from "./pipeline.js";
-import { CATEGORIES, tripLabel, autoCrop, sortPhotos } from "./sorter.js";
-import { editedThumb } from "./feed.js";
-import { effectiveRecipe, GRID_SAFE } from "./imaging/core.js";
+import { CATEGORIES, tripLabel, autoCrop, sortPhotos, sceneLabel } from "./sorter.js";
+import { editedThumb, ensureEdit, validatePhoto } from "./feed.js";
+import { editReport, GRID_SAFE } from "./imaging/core.js";
 import { REASONS } from "./filters.js";
 import { createReview } from "./review.js";
 import { planExport, exportToFolder, exportToZip, triggerDownload, canSaveToFolder, setFilterStrength } from "./download.js";
@@ -607,12 +607,15 @@ function openCrop(p) {
   if (!cropCtx.crop.rect) cropCtx.crop.rect = autoCrop(p).rect;
   $("crop-img").src = p.thumbUrl;
   $("crop-category").replaceChildren(...Object.entries(CATEGORIES).map(([k, c]) => el("option", { value: k, selected: p.sort?.category === k }, c.label)));
-  const e = effectiveRecipe(p.adjust);
-  $("crop-notes").textContent = [
-    p.sort ? `Score ${p.sort.score}/100 · theme fit ${Math.round(p.sort.themeFit * 100)}%${p.sort.lowFit ? " (low theme fit)" : ""}` : "",
-    p.adjust?.notes?.length ? `Filter auto-adjust: ${p.adjust.notes.join("; ")}.` : "Filter: base recipe, no auto-adjust needed.",
-    `Exposure ${e.exposure >= 0 ? "+" : ""}${e.exposure} · Shadows +${e.shadows} · Highlights ${e.highlights} · Temp +${e.temp}`,
-  ].filter(Boolean).join(" ");
+  $("crop-notes").textContent = "Measuring…";
+  ensureEdit(p).then((adj) => {
+    $("crop-notes").textContent = [
+      p.sort ? `Scene: ${sceneLabel(p.sort.scene)}${p.sort.scene?.confident ? "" : " (not certain, so no scene-specific adjustment)"} · score ${p.sort.score}/100 · theme fit ${Math.round(p.sort.themeFit * 100)}%${p.sort.lowFit ? " (low theme fit)" : ""}.` : "",
+      `Applied: ${editReport(adj).join(" · ")}.`,
+    ].filter(Boolean).join(" ");
+  });
+  $("crop-wipe").value = 100;
+  $("crop-out").closest(".compare").style.setProperty("--wipe", "100%");
   const max = Math.min(1, (m.height * 0.8) / m.width);
   $("crop-zoom").value = Math.round(Math.min(100, (cropCtx.crop.rect.w / max) * 100));
   $("dlg-crop").showModal();
@@ -652,6 +655,7 @@ function updateCropPreview() {
     const url = await editedThumb(tmp, { strength: review.view.strength });
     $("crop-out").src = url;
     $("crop-grid").src = url;
+    $("crop-before").src = await editedThumb(tmp, { before: true });
   }, 120);
 }
 
@@ -683,6 +687,8 @@ function setCropRect(cx, cy, w) {
   stage.addEventListener("pointerup", end);
   stage.addEventListener("pointercancel", end);
 })();
+
+$("crop-wipe").addEventListener("input", (e) => $("crop-out").closest(".compare").style.setProperty("--wipe", `${e.target.value}%`));
 
 $("crop-zoom").addEventListener("input", (e) => {
   const r = cropCtx.crop.rect;
@@ -790,6 +796,7 @@ function openDownload() {
     ...years.map((y) => el("option", { value: y }, y === "unsorted" ? "Unsorted, by month" : `${y}, by month`))
   );
   updatePlan();
+  runValidation();
   $("btn-save-folder").hidden = !canSaveToFolder();
   $("btn-save-library").hidden = !libraryEnabled;
   $("download-progress").hidden = true;
@@ -808,8 +815,61 @@ function updatePlan() {
   return plan;
 }
 
+/* Validation before download: every photo must have its edit applied, faces bright enough,
+   highlights not blown. Download stays blocked until every photo passes. */
+let validation = { token: 0, ok: false, failures: [] };
+
+async function runValidation() {
+  const token = ++validation.token;
+  validation.ok = false;
+  const buttons = ["btn-save-zip", "btn-save-folder", "btn-save-library"].map($);
+  buttons.forEach((b) => (b.disabled = true));
+  const box = $("download-check");
+  box.replaceChildren(el("p", { class: "muted" }, "Checking every photo before download…"));
+  const { photos } = planExport($("download-scope").value);
+  const failures = [];
+  let done = 0;
+  for (const p of photos) {
+    if (token !== validation.token) return;
+    try {
+      const r = await validatePhoto(p, review.view.strength);
+      if (!r.ok) failures.push({ p, problems: r.problems });
+    } catch (err) {
+      failures.push({ p, problems: [`could not be checked (${err.message})`] });
+    }
+    box.firstChild.textContent = `Checking every photo before download… ${++done} of ${photos.length}`;
+  }
+  if (token !== validation.token) return;
+  validation = { token, ok: !failures.length, failures };
+  if (!failures.length) {
+    box.replaceChildren(el("p", { class: "muted" }, `✓ All ${photos.length} photos checked: edit applied, faces visible, no blown highlights.`));
+    buttons.forEach((b) => (b.disabled = false));
+    return;
+  }
+  box.replaceChildren(
+    el("p", {}, el("b", {}, `Download blocked: ${failures.length} photo${failures.length === 1 ? "" : "s"} failed the check.`), " Fix the crop or remove / swap these photos, then open Download again."),
+    el(
+      "ul",
+      { class: "validate-list" },
+      failures.map(({ p, problems }) =>
+        el(
+          "li",
+          {},
+          `${p.name}: ${problems.join("; ")} `,
+          el("button", { type: "button", class: "btn ghost small", onclick: () => ($("dlg-download").close(), openCrop(p)) }, "Edit"),
+          " ",
+          p.format === "post"
+            ? el("button", { type: "button", class: "btn ghost small danger", onclick: () => (removeFromSelection(p, settings), refreshReview(), updatePlan(), runValidation()) }, "Remove")
+            : null
+        )
+      )
+    )
+  );
+}
+
 async function doExport(kind) {
   if (busy) return toast("Please wait for the current task to finish.");
+  if (!validation.ok) return toast("Download is blocked until every photo passes the check.", "error");
   const plan = updatePlan();
   const signal = startJob();
   const bar = $("download-bar");
@@ -851,7 +911,7 @@ async function doExport(kind) {
   }
 }
 
-$("download-scope").addEventListener("change", updatePlan);
+$("download-scope").addEventListener("change", () => (updatePlan(), runValidation()));
 $("btn-save-zip").addEventListener("click", () => doExport("zip"));
 $("btn-save-folder").addEventListener("click", () => doExport("folder"));
 $("btn-save-library").addEventListener("click", () => doExport("library"));
