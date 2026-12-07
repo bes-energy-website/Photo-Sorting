@@ -1,22 +1,25 @@
-// The processing pipeline and the app's photo state.
+// The processing pipeline and the app's photo state. Everything runs on this device.
 //
-//   addPhotos()  ->  organize()  ->  score()  ->  assignFormats()  ->  captions
-//   import          dates, range,     Claude        posts / stories /      Claude
-//                   analysis, free    scoring       reels per month
+//   addPhotos()  ->  organize()        ->  sortCandidates()  ->  assignFormats()
+//   import          dates, range,          classify + score      grid batches of 9 (posts),
+//                   analysis, quality      0-100 (sorter.js)     stories / reels per month
 //                   filters, dedupe
 
 import { analyze } from "./imaging/analyzer.js";
 import { readExif } from "./dates.js";
 import { freeFilterReason, markDuplicates, cameraRuleSources } from "./filters.js";
 import { dateRange, effectiveCounts } from "./settings.js";
-import { api, getServerConfig } from "./api.js";
-import { getMany, put } from "./store.js";
-import { runPool, chunk, withRetry, blobToBase64, groupKeyFor, isoDay, MONTHS } from "./util.js";
+import { runPool, groupKeyFor, isoDay } from "./util.js";
+import { sortPhotos, fillGrid, buildTrips } from "./sorter.js";
 
 export const state = {
   photos: [], // all imported photo records
   byKey: new Map(),
-  reels: new Map(), // reelId -> { id, group, caption }
+  reels: new Map(), // reelId -> { id, group }
+  // Instagram grid: batches of 9 (3 carousels of 3). order = photo keys in display order.
+  grid: { order: [], batches: 4, pinned: new Set() },
+  trips: [],
+  tripScope: "all",
   sources: { device: 0, takeout: 0, google: 0 },
   organized: false,
   scored: false,
@@ -31,6 +34,8 @@ export function inScope(p, s) {
   if (!p.people) return true;
   if (p.people === "me") return s.useMe;
   if (p.people === "none") return s.useNoPeople;
+  // Her face has not been picked: every photo with people counts as "with me" until she does.
+  if (!state.meDescriptors.length) return s.useMe || s.useOthers;
   return s.useOthers;
 }
 
@@ -55,6 +60,9 @@ export function clearAll() {
   state.photos = [];
   state.byKey.clear();
   state.reels.clear();
+  state.grid = { order: [], batches: state.grid.batches, pinned: new Set() };
+  state.trips = [];
+  state.tripScope = "all";
   state.sources = { device: 0, takeout: 0, google: 0 };
   state.organized = false;
   state.scored = false;
@@ -93,6 +101,7 @@ export async function organize(settings, { onPhase, onProgress, signal } = {}) {
           const ex = await readExif(blob);
           p.camera = ex.make || ex.model ? { make: ex.make, model: ex.model } : null;
           p.hasExifDate = Boolean(ex.date);
+          if (!p.gps) p.gps = ex.gps;
           p.metaChecked = true;
         }
         const res = await analyze(blob, { name: p.name, type: p.type });
@@ -141,13 +150,8 @@ export async function organize(settings, { onPhase, onProgress, signal } = {}) {
   onPhase?.("dedupe", "Removing duplicates and near-duplicates");
   markDuplicates(groups, settings.dupDistance);
 
-  // AI exclusions from an earlier run still apply.
-  for (const p of analysed) {
-    if (p.status === "candidate" && p.ai?.exclude) {
-      p.status = "rejected";
-      p.rejectReason = `ai-${p.ai.excludeReason}`;
-    }
-  }
+  state.trips = buildTrips(state.photos.filter((p) => p.status === "candidate"));
+  if (state.tripScope !== "all" && !state.trips.some((t) => t.id === state.tripScope)) state.tripScope = "all";
   state.organized = true;
   return summary();
 }
@@ -164,84 +168,121 @@ function orientedWidth(p) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Step: AI scoring                                                    */
+/* Step: classify + score (on device, sorter.js)                       */
 /* ------------------------------------------------------------------ */
 
-const SCORE_BATCH = 6;
-
-export function photosNeedingScore(s) {
-  return state.photos.filter((p) => p.status === "candidate" && !p.ai && (!s || inScope(p, s)));
+/** Photos the grid may use: good, in the chosen people scope and trip, not removed by hand. */
+export function gridPool(settings) {
+  const trip = state.tripScope === "all" ? null : state.trips.find((t) => t.id === state.tripScope);
+  const scope = trip ? new Set(trip.keys) : null;
+  return state.photos.filter((p) => p.status === "candidate" && p.sort && !p.gridRemoved && inScope(p, settings) && (!scope || scope.has(p.key)));
 }
 
-/** Apply cached scores (IndexedDB) and return the photos that still need Claude. */
-export async function applyCachedScores(s) {
-  const need = photosNeedingScore();
-  const cached = await getMany("scores", [...new Set(need.map((p) => p.metrics.phash))]);
-  // Scores are only reused from the same AI provider (Cloudflare AI scores are redone once Claude is set up).
-  const provider = (await getServerConfig().catch(() => ({}))).aiProvider || null;
-  for (const p of need) {
-    const hit = cached.get(p.metrics.phash);
-    if (hit && (!provider || (hit.provider || "claude") === provider)) applyScore(p, hit);
-  }
-  return photosNeedingScore(s);
-}
-
-function applyScore(p, s) {
-  p.ai = s;
-  if (s.exclude) {
-    p.status = "rejected";
-    p.rejectReason = `ai-${s.excludeReason || "other"}`;
-  }
-}
-
-export async function score(settings, { onProgress, signal } = {}) {
-  const need = await applyCachedScores(settings);
-  // One request per unique image hash.
-  const byHash = new Map();
-  for (const p of need) {
-    const h = p.metrics.phash;
-    if (!byHash.has(h)) byHash.set(h, []);
-    byHash.get(h).push(p);
-  }
-  const hashes = [...byHash.keys()];
-  const batches = chunk(hashes, SCORE_BATCH);
-  let done = 0;
-  const failures = [];
-
-  await runPool(
-    batches,
-    3,
-    async (batch) => {
-      try {
-        const photos = await Promise.all(
-          batch.map(async (h) => ({ id: `p${h}`, image: await blobToBase64(byHash.get(h)[0].previewBlob) }))
-        );
-        const res = await withRetry(() => api("/api/score", { method: "POST", body: { photos }, signal }), { signal });
-        for (const h of batch) {
-          const s = res.results?.[`p${h}`];
-          if (!s) {
-            failures.push(h);
-            continue;
-          }
-          const clean = { ...s };
-          delete clean.cached;
-          await put("scores", h, clean);
-          for (const p of byHash.get(h)) applyScore(p, clean);
-        }
-      } catch (err) {
-        if (err.name === "AbortError") throw err;
-        console.warn("score batch failed", err);
-        failures.push(...batch);
-        if (err.status === 401 || err.status === 500) throw err; // configuration problem – stop
-      } finally {
-        done += batch.length;
-        onProgress?.(done, hashes.length);
-      }
-    },
-    { signal }
-  );
+/** Classify and score every good photo (cheap: metrics and faces are already known). */
+export function sortCandidates() {
+  const pool = state.photos.filter((p) => p.status === "candidate" && p.metrics);
+  sortPhotos(pool, { hasMe: state.meDescriptors.length > 0 });
   state.scored = true;
-  return { scored: hashes.length - failures.length, failed: failures.length };
+}
+
+/* ------------------------------------------------------------------ */
+/* Grid: batches of 9, carousels of 3, manual edits always win         */
+/* ------------------------------------------------------------------ */
+
+function syncPostFormats() {
+  const inGrid = new Set(state.grid.order.filter(Boolean));
+  for (const p of state.photos) {
+    if (inGrid.has(p.key)) {
+      p.format = "post";
+      p.reelId = null;
+    } else if (p.format === "post") p.format = null;
+  }
+}
+
+/** (Re)fill the grid. resort=true drops manual pins and re-sorts everything. */
+export function buildGrid(settings, { resort = false } = {}) {
+  const g = state.grid;
+  const pool = gridPool(settings);
+  if (resort) {
+    g.pinned = new Set();
+    // No empty batches: as many as planned, but not more than the photos can fill.
+    g.batches = Math.max(1, Math.min(settings.gridBatches || g.batches, Math.ceil(pool.length / 9)));
+  }
+  const allowed = new Set(pool.map((p) => p.key));
+  // Pinned photos that are no longer allowed (scope changed) are released.
+  for (const k of [...g.pinned]) if (!allowed.has(k)) g.pinned.delete(k);
+  g.order = settings.makePosts ? fillGrid(pool, { batches: g.batches, order: g.order, pinned: g.pinned, byKey: state.byKey }) : [];
+  syncPostFormats();
+}
+
+export function gridPhotos() {
+  return state.grid.order.map((k) => (k ? state.byKey.get(k) : null));
+}
+
+/** Swap two grid positions (drag and drop). Both photos are pinned where she put them. */
+export function gridSwap(i, j) {
+  const o = state.grid.order;
+  if (i === j || i < 0 || j < 0 || i >= o.length || j >= o.length) return;
+  [o[i], o[j]] = [o[j], o[i]];
+  for (const k of [o[i], o[j]]) if (k) state.grid.pinned.add(k);
+}
+
+/** Move a photo to the start of the next batch (adds a batch if needed). */
+export function gridToNextBatch(i, settings) {
+  const g = state.grid;
+  const key = g.order[i];
+  if (!key) return;
+  const nextStart = (Math.floor(i / 9) + 1) * 9;
+  if (nextStart >= g.order.length) {
+    g.batches++;
+    g.order.push(...new Array(9).fill(null));
+  }
+  g.order.splice(i, 1);
+  g.order.splice(nextStart, 0, key); // after the removal this index is the first slot of the next batch
+  g.order.length = g.batches * 9;
+  g.pinned.add(key);
+  // Everything she has placed so far stays; the gap is refilled.
+  for (const k of g.order) if (k) g.pinned.add(k);
+  buildGrid(settings);
+}
+
+/** Remove a photo from the grid; its slot is refilled with the next best photo that fits. */
+export function gridRemove(i, settings) {
+  const g = state.grid;
+  const key = g.order[i];
+  if (!key) return;
+  const p = state.byKey.get(key);
+  p.gridRemoved = true;
+  g.pinned.delete(key);
+  for (const k of g.order) if (k && k !== key) g.pinned.add(k);
+  g.order[i] = null;
+  buildGrid(settings);
+}
+
+/** Put a photo into the grid: first empty slot, or a new batch. */
+export function gridInsert(p, settings, at = -1) {
+  const g = state.grid;
+  p.gridRemoved = false;
+  let i = at >= 0 ? at : g.order.indexOf(null);
+  if (i < 0) {
+    i = g.order.length;
+    g.batches++;
+    g.order.push(...new Array(9).fill(null));
+  }
+  const out = g.order[i];
+  if (out) {
+    state.byKey.get(out).gridRemoved = true;
+    g.pinned.delete(out);
+  }
+  g.order[i] = p.key;
+  for (const k of g.order) if (k) g.pinned.add(k);
+  buildGrid(settings);
+}
+
+export function gridAddBatch(settings) {
+  state.grid.batches++;
+  for (const k of state.grid.order) if (k) state.grid.pinned.add(k);
+  buildGrid(settings);
 }
 
 /* ------------------------------------------------------------------ */
@@ -250,7 +291,7 @@ export async function score(settings, { onProgress, signal } = {}) {
 
 const isPortrait = (p) => p.metrics.height / p.metrics.width >= 1.15;
 const isLandscape = (p) => p.metrics.width / p.metrics.height >= 1.15;
-const rank = (p) => (p.ai?.score ?? 0) + Math.min(p.metrics.sharpness, 3000) / 100000;
+const rank = (p) => (p.sort?.score ?? 0) + Math.min(p.metrics.sharpness, 3000) / 100000;
 // Stories and reels are 9:16: vertical photos lose far less in the crop.
 const verticalRank = (p) => rank(p) + (isPortrait(p) ? 1.5 : 0) - (isLandscape(p) ? 1.5 : 0);
 
@@ -265,10 +306,11 @@ export function photosInGroup(group) {
 }
 
 /**
- * (Re)assign formats in every group. Photos the user placed or removed by hand keep
- * their choice; everything else is re-filled from the best remaining candidates.
+ * Feed posts come from the grid (batches of 9). Stories and reels are then picked per
+ * month from what is left. Photos placed or removed by hand keep their choice.
  */
-export function assignFormats(settings) {
+export function assignFormats(settings, { resort = false } = {}) {
+  buildGrid(settings, { resort });
   const previousReels = state.reels;
   state.reels = new Map();
   for (const group of groupsInOrder()) assignGroup(group, settings, previousReels);
@@ -279,24 +321,20 @@ function assignGroup(group, settings, previousReels) {
   const s = { postsPerMonth: c.posts, storiesPerMonth: c.stories, reelsPerMonth: c.reels, reelFrames: c.reelFrames };
   const all = photosInGroup(group);
   for (const p of all) {
-    if (!p.locked) {
+    if (!p.locked && p.format !== "post") {
       p.format = null;
       p.reelId = null;
     }
   }
-  const locked = all.filter((p) => p.locked && p.format);
+  const locked = all.filter((p) => p.locked && p.format && p.format !== "post");
   const pool = all
-    .filter((p) => !p.locked && !p.userRemoved && p.status === "candidate" && p.ai && !p.ai.exclude && inScope(p, settings))
+    .filter((p) => !p.format && !p.locked && !p.userRemoved && p.status === "candidate" && p.sort && inScope(p, settings))
     .sort((a, b) => rank(b) - rank(a));
   const take = (list, n) => {
     const picked = list.slice(0, Math.max(0, n));
     for (const p of picked) pool.splice(pool.indexOf(p), 1);
     return picked;
   };
-
-  // Posts: the best photos overall.
-  const postSlots = s.postsPerMonth - locked.filter((p) => p.format === "post").length;
-  for (const p of take(pool, postSlots)) p.format = "post";
 
   // Stories: best remaining, vertical preferred.
   pool.sort((a, b) => verticalRank(b) - verticalRank(a));
@@ -328,7 +366,7 @@ function assignGroup(group, settings, previousReels) {
   }
   for (const id of reelIds) {
     const prev = previousReels.get(id);
-    state.reels.set(id, { id, group, caption: prev?.caption || null });
+    state.reels.set(id, { id, group });
   }
 }
 
@@ -353,7 +391,8 @@ export function swapCandidates(group) {
     });
 }
 
-export function removeFromSelection(p) {
+export function removeFromSelection(p, settings) {
+  if (p.format === "post") return gridRemove(state.grid.order.indexOf(p.key), settings);
   const reelId = p.reelId;
   p.format = null;
   p.reelId = null;
@@ -362,7 +401,12 @@ export function removeFromSelection(p) {
   if (reelId && reelFrames(reelId).length === 0) state.reels.delete(reelId);
 }
 
-export function placeInto(p, format, reelId = null) {
+export function placeInto(p, format, reelId = null, settings = null) {
+  if (format === "post") {
+    p.locked = false;
+    p.userRemoved = false;
+    return gridInsert(p, settings);
+  }
   p.format = format;
   p.reelId = format === "reel" ? reelId : null;
   p.locked = true;
@@ -370,144 +414,32 @@ export function placeInto(p, format, reelId = null) {
 }
 
 /** Replace `out` with `incoming`, keeping the slot (format / reel). */
-export function swap(out, incoming) {
+export function swap(out, incoming, settings) {
   const format = out.format;
   const reelId = out.reelId;
-  removeFromSelection(out);
-  placeInto(incoming, format, reelId);
-  if (reelId && !state.reels.has(reelId)) state.reels.set(reelId, { id: reelId, group: out.group, caption: null });
+  if (format === "post") return gridInsert(incoming, settings, state.grid.order.indexOf(out.key));
+  removeFromSelection(out, settings);
+  placeInto(incoming, format, reelId, settings);
+  if (reelId && !state.reels.has(reelId)) state.reels.set(reelId, { id: reelId, group: out.group });
 }
 
-export function changeFormat(p, format) {
+export function changeFormat(p, format, settings) {
   if (format === p.format) return;
+  if (p.format === "post") {
+    const i = state.grid.order.indexOf(p.key);
+    state.grid.order[i] = null;
+    state.grid.pinned.delete(p.key);
+    p.format = null;
+    buildGrid(settings);
+  }
   const oldReel = p.reelId;
   let reelId = null;
   if (format === "reel") {
     reelId = [...state.reels.values()].find((r) => r.group === p.group)?.id || `${p.group}-reel1`;
-    if (!state.reels.has(reelId)) state.reels.set(reelId, { id: reelId, group: p.group, caption: null });
+    if (!state.reels.has(reelId)) state.reels.set(reelId, { id: reelId, group: p.group });
   }
-  placeInto(p, format, reelId);
+  placeInto(p, format, reelId, settings);
   if (oldReel && reelFrames(oldReel).length === 0) state.reels.delete(oldReel);
-}
-
-/* ------------------------------------------------------------------ */
-/* Captions                                                            */
-/* ------------------------------------------------------------------ */
-
-function captionDate(p) {
-  if (!p.date) return "";
-  return `${MONTHS[p.date.getMonth()]} ${p.date.getFullYear()}`;
-}
-
-function styleFrom(s) {
-  return {
-    tone: s.tone,
-    language: s.language,
-    hashtagCount: s.hashtagCount,
-    alwaysHashtags: s.alwaysHashtags,
-    emoji: s.emoji,
-    accountNote: s.accountNote,
-  };
-}
-
-/** Load captions saved in earlier sessions for these photos. */
-export async function restoreCaptions() {
-  const need = state.photos.filter((p) => (p.format === "post" || p.format === "story") && !p.caption);
-  const keys = need.map((p) => `${p.format}:${p.metrics.phash}`);
-  const got = await getMany("captions", keys);
-  for (const p of need) {
-    const c = got.get(`${p.format}:${p.metrics.phash}`);
-    if (c) p.caption = c;
-  }
-  for (const r of state.reels.values()) {
-    if (r.caption) continue;
-    const c = (await getMany("captions", [reelCacheKey(r.id)])).get(reelCacheKey(r.id));
-    if (c) r.caption = c;
-  }
-}
-
-function reelCacheKey(reelId) {
-  return `reel:${reelFrames(reelId).map((p) => p.metrics.phash).join(".")}`;
-}
-
-export async function saveCaption(p) {
-  if (p.caption && p.metrics) await put("captions", `${p.format}:${p.metrics.phash}`, p.caption);
-}
-
-export async function saveReelCaption(reel) {
-  if (reel.caption) await put("captions", reelCacheKey(reel.id), reel.caption);
-}
-
-/**
- * Generate captions.
- * @param photos post/story photos to caption
- * @param reels reel records to caption
- */
-export async function generateCaptions({ photos = [], reels = [], regenerate = false }, settings, { onProgress, signal } = {}) {
-  const style = styleFrom(settings);
-  const jobs = [];
-  for (const kind of ["post", "story"]) {
-    const list = photos.filter((p) => p.format === kind && (regenerate || !p.caption));
-    for (const batch of chunk(list, 4)) jobs.push({ kind, batch });
-  }
-  for (const r of reels) if (regenerate || !r.caption) jobs.push({ kind: "reel", reel: r });
-  let done = 0;
-  const errors = [];
-
-  await runPool(
-    jobs,
-    2,
-    async (job) => {
-      try {
-        if (job.kind === "reel") {
-          const frames = reelFrames(job.reel.id).slice(0, 10);
-          if (!frames.length) return;
-          const photosBody = await Promise.all(
-            frames.map(async (p, i) => ({ id: `f${i + 1}`, image: await blobToBase64(p.previewBlob), date: captionDate(p) }))
-          );
-          const res = await withRetry(
-            () =>
-              api("/api/caption", {
-                method: "POST",
-                body: { kind: "reel", reelId: "reel", photos: photosBody, style, previous: regenerate ? job.reel.caption?.caption : undefined },
-                signal,
-              }),
-            { signal }
-          );
-          const c = res.results?.reel;
-          if (c) {
-            job.reel.caption = c;
-            await saveReelCaption(job.reel);
-          }
-        } else {
-          const body = await Promise.all(
-            job.batch.map(async (p) => ({
-              id: p.key,
-              image: await blobToBase64(p.previewBlob),
-              date: captionDate(p),
-              previous: regenerate ? p.caption?.caption : undefined,
-            }))
-          );
-          const res = await withRetry(() => api("/api/caption", { method: "POST", body: { kind: job.kind, photos: body, style }, signal }), { signal });
-          for (const p of job.batch) {
-            const c = res.results?.[p.key];
-            if (c) {
-              p.caption = c;
-              await saveCaption(p);
-            }
-          }
-        }
-      } catch (err) {
-        if (err.name === "AbortError") throw err;
-        errors.push(err);
-      } finally {
-        done++;
-        onProgress?.(done, jobs.length);
-      }
-    },
-    { signal }
-  );
-  if (errors.length) throw errors[0];
 }
 
 /* ------------------------------------------------------------------ */

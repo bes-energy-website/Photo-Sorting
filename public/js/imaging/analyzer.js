@@ -93,7 +93,7 @@ async function runOnMain(msg) {
     const bitmap = await decodeMain(msg.blob);
     try {
       if (msg.type === "analyze") return { ok: true, ...(await analyzeBitmap(bitmap)) };
-      return { ok: true, blobs: await renderOutputs(bitmap, msg.focal, msg.corr, msg.outputs) };
+      return { ok: true, blobs: await renderOutputs(bitmap, msg.job) };
     } finally {
       bitmap.close?.();
     }
@@ -148,8 +148,9 @@ export async function analyze(blob, { name, type } = {}) {
   return res;
 }
 
-export async function render(blob, focal, corr, outputs) {
-  const res = await run({ type: "render", blob, focal, corr, outputs });
+/** Render edited outputs. job = { outputs, crop, focal, adj, strength } (see core.js renderOutputs). */
+export async function render(blob, job) {
+  const res = await run({ type: "render", blob, job });
   if (!res.ok) throw new Error(res.error || "Render failed");
   return res.blobs;
 }

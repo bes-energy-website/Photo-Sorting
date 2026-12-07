@@ -3,7 +3,7 @@
 // takes the date from each photo's JSON sidecar, and falls back to EXIF.
 
 import { ZipReader, BlobReader, BlobWriter, TextWriter, configure } from "../../vendor/zip.min.js";
-import { readExif, validDate } from "../dates.js";
+import { readExif, validDate, validGps } from "../dates.js";
 import { runPool } from "../util.js";
 
 configure({ useWebWorkers: false });
@@ -109,7 +109,15 @@ export async function importTakeout(zipFiles, { onStatus, onProgress, signal } =
           if (!Number.isFinite(ts) || ts <= 0) return; // album metadata etc.
           const [dir, file] = splitPath(e.filename);
           const { stem, dup } = sidecarStem(file);
-          const rec = { stem, dup, title: j.title || "", date: validDate(new Date(ts * 1000)) };
+          const geo = j.geoData || j.geoDataExif || {};
+          const rec = {
+            stem,
+            dup,
+            title: j.title || "",
+            date: validDate(new Date(ts * 1000)),
+            favorite: j.favorited === true,
+            gps: validGps(geo.latitude, geo.longitude) || validGps(j.geoDataExif?.latitude, j.geoDataExif?.longitude),
+          };
           if (!byDir.has(dir)) byDir.set(dir, []);
           byDir.get(dir).push(rec);
         } catch {
@@ -131,11 +139,13 @@ export async function importTakeout(zipFiles, { onStatus, onProgress, signal } =
         const side = matchSidecar(file, byDir.get(dir) || []);
         let date = side?.date || null;
         let dateSource = date ? "takeout-json" : null;
+        let gps = side?.gps || null;
         if (side) withJson++;
         if (!date) {
           const ex = await readExif(await getBlob());
           date = ex.date;
           dateSource = date ? "exif" : null;
+          gps = gps || ex.gps;
         }
         return {
           source: "takeout",
@@ -145,6 +155,8 @@ export async function importTakeout(zipFiles, { onStatus, onProgress, signal } =
           size: e.uncompressedSize,
           date,
           dateSource,
+          gps,
+          favorite: Boolean(side?.favorite),
           camera: undefined, // read from EXIF during analysis
           metaChecked: false,
           hasExifDate: undefined,

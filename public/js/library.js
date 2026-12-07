@@ -70,7 +70,7 @@ function organise(files) {
   const years = new Map();
   for (const f of files) {
     const parts = f.path.split("/");
-    if (parts.length < 2 || f.path === "captions.csv") continue;
+    if (parts.length < 2 || f.path === "captions.csv" || f.path.endsWith(".json")) continue;
     let year, month, rest;
     if (parts[0] === "Unsorted") {
       year = "Unsorted";

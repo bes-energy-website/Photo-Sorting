@@ -36,12 +36,15 @@
     <!-- 1. Connect & import -->
     <section id="screen-import" class="screen">
       <h1>Find your Instagram-worthy photos</h1>
-      <p class="lead">Import from any of the three sources below. Photos are analysed in your browser; only small previews of the best candidates are sent for AI scoring and captions. Nothing is ever posted.</p>
+      <p class="lead">Import from any of the three sources below. Sorting, cropping and the filter all run in your browser: your photos are not uploaded anywhere unless you choose “Save to my library”. Nothing is ever posted and no captions are written.</p>
+
+      <div class="dropzone" id="dropzone">Drop photos, a folder or Takeout .zip files anywhere on this page</div>
 
       <div class="sources">
         <article class="source-card">
           <h2>Google Photos</h2>
           <p>Sign in with Google and pick photos in Google's own picker: up to 500 per pick (for example one year or album at a time), then press Done. Pick again to add more. For a whole library, use Google Takeout.</p>
+          <p class="hint"><b>Only your photos:</b> in Google Photos, open your face under <i>People</i> and make a <i>live album</i> of it (for example "Me"). In the picker, search that album name and select from it.</p>
           <button class="btn primary" id="btn-google">Connect &amp; pick photos</button>
           <p class="source-status" id="status-google"></p>
         </article>
@@ -111,21 +114,30 @@
       <div class="panel">
         <h2>What do you want to make?</h2>
         <div class="make-row">
-          <label class="check"><input type="checkbox" id="make-posts" /> <b>Posts</b></label>
-          <label class="inline"><input type="number" id="n-posts" min="1" max="30" /> per month</label>
-          <span class="muted">4:5 and 1:1, caption + hashtags</span>
+          <label class="check"><input type="checkbox" id="make-posts" /> <b>Grid posts</b></label>
+          <label class="inline"><input type="number" id="n-batches" min="1" max="40" /> batches of 9</label>
+          <span class="muted">4:5 (1080 × 1350), 3 carousels of 3 per batch, sorted for a balanced grid</span>
+        </div>
+        <div class="make-row">
+          <label class="inline">From <select id="plan-trip"><option value="all">All trips</option></select></label>
+          <span class="muted">Pick one trip to build its grid on its own.</span>
         </div>
         <div class="make-row">
           <label class="check"><input type="checkbox" id="make-stories" /> <b>Stories</b></label>
           <label class="inline"><input type="number" id="n-stories" min="1" max="30" /> per month</label>
-          <span class="muted">9:16, short text line</span>
+          <span class="muted">9:16</span>
         </div>
         <div class="make-row">
           <label class="check"><input type="checkbox" id="make-reels" /> <b>Reels</b></label>
           <label class="inline"><input type="number" id="n-reels" min="1" max="5" /> per month</label>
           <label class="inline"><input type="number" id="n-frames" min="3" max="10" /> photos each</label>
-          <span class="muted">9:16 frames + one caption</span>
+          <span class="muted">9:16 frames</span>
         </div>
+      </div>
+
+      <div class="panel">
+        <h2>Filter: Bright Travel Diary</h2>
+        <p class="muted">One locked recipe for every photo: Temp +4 · Exposure +0.20 · Contrast +10 · Highlights −18 · Shadows +25 · Whites +10 · Vibrance +15 · Saturation +5 · Clarity +8. Per photo it only lifts dark shots, tames bright skies and blue, keeps sunsets gold and protects skin tones. Before/After and strength are on the review screen.</p>
       </div>
 
       <p class="muted" id="plan-cost"></p>
@@ -151,17 +163,21 @@
     <section id="screen-review" class="screen wide" hidden>
       <div class="review-toolbar">
         <div class="tabs" role="tablist" id="format-tabs">
-          <button role="tab" data-format="all" class="active">All</button>
-          <button role="tab" data-format="post">Posts</button>
+          <button role="tab" data-format="grid" class="active">Grid</button>
+          <button role="tab" data-format="trips">Trips</button>
+          <button role="tab" data-format="all">By month</button>
           <button role="tab" data-format="story">Stories</button>
           <button role="tab" data-format="reel">Reels</button>
         </div>
         <div class="toolbar-actions">
-          <label class="crop-toggle"><span>Post crop</span>
-            <select id="post-crop"><option value="45">4:5</option><option value="11">1:1</option></select>
+          <div class="segmented" role="group" aria-label="Before or after the filter">
+            <button type="button" id="btn-before">Before</button>
+            <button type="button" id="btn-after" class="active">After</button>
+          </div>
+          <label class="crop-toggle"><span>Filter strength <b id="strength-val">100%</b></span>
+            <input type="range" id="strength" min="70" max="100" step="5" value="100" />
           </label>
           <button class="btn ghost" id="btn-change-plan">Change plan</button>
-          <button class="btn ghost" id="btn-captions-all">Captions for all</button>
           <button class="btn primary" id="btn-download">Download</button>
         </div>
       </div>
@@ -188,18 +204,6 @@
             <label>To <input type="date" name="toDate" placeholder="today" /></label>
           </div>
           <label class="check"><input type="checkbox" name="includeUnsorted" /> Include undated photos ("Unsorted")</label>
-        </fieldset>
-
-        <fieldset>
-          <legend>Captions</legend>
-          <label>Tone <input type="text" name="tone" maxlength="120" /></label>
-          <div class="grid2">
-            <label>Language <input type="text" name="language" maxlength="40" /></label>
-            <label>Hashtags per post <input type="number" name="hashtagCount" min="0" max="30" /></label>
-          </div>
-          <label>Always include hashtags <input type="text" name="alwaysHashtags" placeholder="#yourtag #another" /></label>
-          <label>About the account (optional) <textarea name="accountNote" rows="2" maxlength="400" placeholder="e.g. Vancouver-based, outdoors and food"></textarea></label>
-          <label class="check"><input type="checkbox" name="emoji" /> Allow emoji</label>
         </fieldset>
 
         <details>
@@ -271,7 +275,7 @@
       <div class="sheet-body">
         <label>What to download <select id="download-scope"></select></label>
         <p class="muted" id="download-plan"></p>
-        <p class="hint">Files are saved as <code>Year / MM - Month / Posts · Stories · Reels</code>, each photo with a .txt caption, plus a <code>captions.csv</code> index.</p>
+        <p class="hint" id="download-hint"></p>
         <div class="progress" hidden id="download-progress"><div class="progress-bar" id="download-bar"></div></div>
         <p class="muted" id="download-text"></p>
       </div>
@@ -279,6 +283,34 @@
         <button type="button" class="btn ghost" id="btn-save-folder" hidden>Save to folder</button>
         <button type="button" class="btn ghost" id="btn-save-zip">Download .zip</button>
         <button type="button" class="btn primary" id="btn-save-library" hidden>Save to my library</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Crop check (4:5) -->
+  <dialog id="dlg-crop" class="sheet">
+    <form method="dialog">
+      <header><h2>Crop check · 4:5</h2><button class="icon-btn" value="cancel" aria-label="Close">✕</button></header>
+      <div class="sheet-body">
+        <div class="crop-stage" id="crop-stage">
+          <img id="crop-img" alt="" />
+          <div class="crop-box" id="crop-box"><div class="crop-safe"></div></div>
+        </div>
+        <p class="hint">Drag the box to nudge the crop. The dashed lines are the 3:4 area the profile grid shows; keep faces inside them.</p>
+        <label>Size <input type="range" id="crop-zoom" min="50" max="100" value="100" /></label>
+        <div class="segmented" role="group" aria-label="Fit">
+          <button type="button" data-mode="crop">Crop</button>
+          <button type="button" data-mode="blur">Blur border</button>
+          <button type="button" data-mode="white">White border</button>
+        </div>
+        <p class="muted" id="crop-reason"></p>
+        <div class="crop-preview"><div><small>Export (4:5)</small><img id="crop-out" alt="" /></div><div><small>In the grid (3:4)</small><div class="frame r34"><img id="crop-grid" alt="" /></div></div></div>
+        <label>Category <select id="crop-category"></select></label>
+        <p class="muted" id="crop-notes"></p>
+      </div>
+      <footer>
+        <button type="button" class="btn ghost" id="btn-crop-auto">Auto crop</button>
+        <button class="btn primary" value="save">Done</button>
       </footer>
     </form>
   </dialog>

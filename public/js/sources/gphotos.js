@@ -86,7 +86,7 @@ export async function pickPhotos(pickerWindow, { onStatus, signal } = {}) {
     Number.isFinite(expireAt) ? expireAt : Infinity
   );
   const deadline = new Date(timeoutAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-  onStatus?.(`Choose up to 500 photos in Google Photos and press Done before ${deadline}.`, url);
+  onStatus?.(`Choose up to 500 photos and press Done before ${deadline}. Tip: search your "Me" album name to see only your photos.`, url);
 
   let s = session;
   while (!s.mediaItemsSet) {

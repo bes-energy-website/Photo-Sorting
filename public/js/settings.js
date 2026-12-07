@@ -14,10 +14,11 @@ export function defaults() {
     fromDate: yearsAgoISO(5),
     toDate: "", // empty = today
     // "What do you want to make?" – chosen on the plan screen after sorting.
-    makePosts: true,
+    makePosts: true, // grid posts (batches of 9)
+    gridBatches: 4,
+    filterStrength: 1, // Bright Travel Diary strength, 0.7-1.0
     makeStories: false,
     makeReels: false,
-    postsPerMonth: 5, // feed posts, exported as 4:5 and 1:1
     storiesPerMonth: 3, // 9:16 stories
     reelsPerMonth: 1, // reels per month, each built from `reelFrames` photos
     reelFrames: 6,
@@ -27,14 +28,6 @@ export function defaults() {
     useOthers: false,
     rememberMe: false,
     includeUnsorted: true,
-
-    // Captions
-    tone: "warm, natural and concise",
-    language: "English",
-    hashtagCount: 8,
-    alwaysHashtags: "",
-    emoji: true,
-    accountNote: "",
 
     // Free filters (advanced)
     minWidth: 1080,
@@ -53,7 +46,8 @@ export function loadSettings() {
   try {
     const raw = JSON.parse(localStorage.getItem(KEY) || "{}");
     const s = { ...defaults(), ...raw };
-    s.postsPerMonth = clampInt(s.postsPerMonth, 0, 30);
+    s.gridBatches = clampInt(s.gridBatches, 1, 40);
+    s.filterStrength = Math.min(1, Math.max(0.7, Number(s.filterStrength) || 1));
     s.storiesPerMonth = clampInt(s.storiesPerMonth, 0, 30);
     s.reelsPerMonth = clampInt(s.reelsPerMonth, 0, 5);
     s.reelFrames = clampInt(s.reelFrames, 3, 10);
@@ -79,7 +73,7 @@ export function saveSettings(s) {
 /** Per-month counts actually used for selection (0 when a format is not wanted). */
 export function effectiveCounts(s) {
   return {
-    posts: s.makePosts ? s.postsPerMonth : 0,
+    posts: 0, // grid posts are chosen by the grid builder, not per month
     stories: s.makeStories ? s.storiesPerMonth : 0,
     reels: s.makeReels ? s.reelsPerMonth : 0,
     reelFrames: s.reelFrames,

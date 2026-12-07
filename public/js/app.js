@@ -6,12 +6,15 @@ import { importFiles } from "./sources/files.js";
 import { importTakeout } from "./sources/takeout.js";
 import { prepareGoogle, signIn, hasValidToken, pickPhotos } from "./sources/gphotos.js";
 import {
-  state, addPhotos, clearAll, organize, applyCachedScores, score, assignFormats, restoreCaptions,
-  generateCaptions, removeFromSelection, swap, placeInto, changeFormat, swapCandidates, summary, photosInGroup, inScope,
+  state, addPhotos, clearAll, organize, sortCandidates, assignFormats, buildGrid, gridSwap, gridToNextBatch, gridRemove,
+  gridAddBatch, gridPool, removeFromSelection, swap, placeInto, changeFormat, swapCandidates, summary, photosInGroup, inScope,
 } from "./pipeline.js";
+import { CATEGORIES, tripLabel, autoCrop, sortPhotos } from "./sorter.js";
+import { editedThumb } from "./feed.js";
+import { effectiveRecipe, GRID_SAFE } from "./imaging/core.js";
 import { REASONS } from "./filters.js";
 import { createReview } from "./review.js";
-import { planExport, exportToFolder, exportToZip, triggerDownload, canSaveToFolder } from "./download.js";
+import { planExport, exportToFolder, exportToZip, triggerDownload, canSaveToFolder, setFilterStrength } from "./download.js";
 import { clearStore } from "./store.js";
 import { loadModels, scanFaces, tagPeople, descriptorsFromSelfies, loadSavedMe, saveMe, forgetMe, releaseFaces } from "./faces.js";
 import { el, groupLabel } from "./util.js";
@@ -109,7 +112,6 @@ async function checkBackend() {
     }
     const cfg = await getServerConfig();
     const notes = [];
-    if (!cfg.aiConfigured) notes.push("no AI is configured, so scoring and captions are unavailable");
     if (!cfg.googleClientId) notes.push("Google Photos is not configured (<code>GOOGLE_CLIENT_ID</code>)");
     if (cfg.requiresAccessCode && !settings.accessCode) notes.push("this Worker needs an access code: enter it in Settings");
     banner(notes.length ? `Note: ${notes.join("; ")}.` : "");
@@ -235,7 +237,6 @@ async function runOrganize() {
       onPhase: (id, label) => progress.phase(id, label),
       onProgress: (d, t) => progress.set(d, t),
     });
-    await applyCachedScores(settings);
     showPlan();
   } catch (err) {
     errorToast(err);
@@ -299,7 +300,15 @@ function showPlan() {
   $("make-posts").checked = settings.makePosts;
   $("make-stories").checked = settings.makeStories;
   $("make-reels").checked = settings.makeReels;
-  $("n-posts").value = settings.postsPerMonth || 5;
+  $("n-batches").value = settings.gridBatches || 4;
+  const tripSel = $("plan-trip");
+  tripSel.replaceChildren(
+    el("option", { value: "all" }, "All trips"),
+    ...state.trips
+      .map((t) => [t, t.keys.filter((k) => state.byKey.get(k)?.status === "candidate").length])
+      .filter(([, n]) => n)
+      .map(([t, n]) => el("option", { value: t.id, selected: state.tripScope === t.id }, `${tripLabel(t)} (${n})`))
+  );
   $("n-stories").value = settings.storiesPerMonth || 3;
   $("n-reels").value = settings.reelsPerMonth || 1;
   $("n-frames").value = settings.reelFrames;
@@ -361,9 +370,10 @@ function updateScope() {
   }
   if (scanned && !state.meDescriptors.length) $("cnt-me").textContent = "(pick your face above)";
   $("scope-hint").textContent = scanned ? "" : "Scan for faces above to choose by people. Until then every good photo is used.";
-  const need = state.photos.filter((p) => p.status === "candidate" && !p.ai && inScope(p, settings)).length;
-  const inUse = candidatesList().filter((p) => inScope(p, settings)).length;
-  $("plan-cost").textContent = `${inUse} photos will be considered. ${need ? `${need} need AI scoring (small previews are sent to your Worker; each photo is scored once).` : "All are already scored."}`;
+  const trip = state.tripScope === "all" ? null : state.trips.find((t) => t.id === state.tripScope);
+  const tripKeys = trip ? new Set(trip.keys) : null;
+  const inUse = candidatesList().filter((p) => inScope(p, settings) && (!tripKeys || tripKeys.has(p.key))).length;
+  $("plan-cost").textContent = `${inUse} photos will be sorted on this device${trip ? ` (trip: ${tripLabel(trip)})` : ""}. Nothing is uploaded.`;
 }
 
 async function runFaceScan() {
@@ -420,14 +430,16 @@ function readPlan() {
   settings.makePosts = $("make-posts").checked;
   settings.makeStories = $("make-stories").checked;
   settings.makeReels = $("make-reels").checked;
-  settings.postsPerMonth = num("n-posts", 1, 30, 5);
+  settings.gridBatches = num("n-batches", 1, 40, 4);
+  state.grid.batches = settings.gridBatches;
+  state.tripScope = $("plan-trip").value || "all";
   settings.storiesPerMonth = num("n-stories", 1, 30, 3);
   settings.reelsPerMonth = num("n-reels", 1, 5, 1);
   settings.reelFrames = num("n-frames", 3, 10, 6);
   saveSettings(settings);
 }
 
-for (const id of ["use-me", "use-none", "use-others", "make-posts", "make-stories", "make-reels", "n-posts", "n-stories", "n-reels", "n-frames"]) {
+for (const id of ["use-me", "use-none", "use-others", "make-posts", "make-stories", "make-reels", "n-batches", "plan-trip", "n-stories", "n-reels", "n-frames"]) {
   $(id).addEventListener("change", () => {
     readPlan();
     updateScope();
@@ -445,24 +457,29 @@ async function runBuild() {
   if (state.facesScanned && settings.useMe && !state.meDescriptors.length && !settings.useNoPeople && !settings.useOthers) {
     return toast("Tap your face (or upload a selfie) so I can find the photos you're in.", "error");
   }
-  const need = state.photos.filter((p) => p.status === "candidate" && !p.ai && inScope(p, settings)).length;
-  if (need) {
+  // Faces are needed to tell portraits of her from landscapes: scan on this device if not done yet.
+  const unscanned = candidatesList().filter((p) => !p.faces);
+  if (unscanned.length) {
     const signal = startJob();
-    progress.start("Scoring with AI", [["score", "Scoring Instagram suitability"]]);
-    progress.phase("score");
+    progress.start("Sorting your photos", [["models", "Loading face models"], ["scan", "Finding faces (on this device)"]]);
     try {
-      const res = await score(settings, { signal, onProgress: (d, t) => progress.set(d, t, `${d} of ${t} photos scored`) });
-      if (res.failed) toast(`${res.failed} photos could not be scored and were skipped. Build again later to retry them.`, "error", 9000);
+      progress.phase("models");
+      await loadModels();
+      progress.phase("scan");
+      state.faceClusters = await scanFaces(candidatesList(), { signal, onProgress: (d, t) => progress.set(d, t, `${d} of ${t} photos`) });
+      state.facesScanned = true;
+      retag();
     } catch (err) {
       errorToast(err);
-      showPlan();
-      return;
+      if (err?.name === "AbortError") return showPlan();
+      toast("Face finding failed; photos are sorted without it (portraits may be classed as landscapes).", "error", 9000);
     } finally {
       endJob();
     }
   }
-  assignFormats(settings);
-  await restoreCaptions();
+  sortCandidates();
+  assignFormats(settings, { resort: true });
+  review.view.filter = settings.makePosts ? "grid" : "all";
   showReview();
 }
 
@@ -471,41 +488,75 @@ async function runBuild() {
 /* ------------------------------------------------------------------ */
 
 const review = createReview($("review"), {
+  onGridSwap(i, j) {
+    gridSwap(i, j);
+    refreshReview();
+  },
+  onGridNext(i) {
+    gridToNextBatch(i, settings);
+    refreshReview();
+  },
+  onGridRemove(i) {
+    gridRemove(i, settings);
+    refreshReview();
+    toast("Removed from the grid; the slot was refilled. Use Swap in “By month” or “+ Batch” to bring photos back.", "", 4000);
+  },
+  onResort() {
+    sortCandidates();
+    assignFormats(settings, { resort: true });
+    refreshReview();
+    toast("Re-sorted. Your manual placements were reset.");
+  },
+  onAddBatch() {
+    gridAddBatch(settings);
+    settings.gridBatches = state.grid.batches;
+    saveSettings(settings);
+    refreshReview();
+  },
+  onTrip(id) {
+    state.tripScope = id;
+    assignFormats(settings, { resort: true });
+    review.view.filter = "grid";
+    syncTabs();
+    refreshReview();
+  },
+  onFavorite(p) {
+    p.favorite = !p.favorite;
+    // Re-score this photo (favourite is 10% of the score); its grid place stays.
+    sortPhotos([p], { hasMe: state.meDescriptors.length > 0, compareWith: candidatesList() });
+    refreshReview();
+  },
+  onCrop(p) {
+    openCrop(p);
+  },
   onRemove(p) {
-    removeFromSelection(p);
-    review.renderMonth(p.group);
-    updateReviewStats();
+    removeFromSelection(p, settings);
+    refreshReview(p.group);
   },
   onSwap(p) {
-    openSwap(p.group, { replacing: p });
+    openSwap(p.format === "post" ? null : p.group, { replacing: p });
   },
   onAdd(group, format, reelId) {
-    openSwap(group, { format: format || "post", reelId });
+    openSwap(format === "post" ? null : group, { format: format || "post", reelId });
   },
   onFormat(p, format) {
-    changeFormat(p, format);
-    review.renderMonth(p.group);
-    updateReviewStats();
-  },
-  async onRegen(p) {
-    await captionJob({ photos: [p], regenerate: true }, [p.group]);
-  },
-  async onReelRegen(reel) {
-    await captionJob({ reels: [reel], regenerate: true }, [reel.group]);
-  },
-  async onGroupCaptions(groups) {
-    const set = new Set(groups);
-    await captionJob(
-      {
-        photos: state.photos.filter((p) => set.has(p.group) && (p.format === "post" || p.format === "story")),
-        reels: [...state.reels.values()].filter((r) => set.has(r.group)),
-      },
-      groups
-    );
+    changeFormat(p, format, settings);
+    refreshReview(p.group);
   },
 });
 
+function refreshReview(group) {
+  if (group) review.renderMonth(group);
+  else review.render();
+  updateReviewStats();
+}
+
+function syncTabs() {
+  for (const x of $("format-tabs").children) x.classList.toggle("active", x.dataset.format === review.view.filter);
+}
+
 function showReview() {
+  syncTabs();
   review.render();
   updateReviewStats();
   show("review");
@@ -514,51 +565,158 @@ function showReview() {
 function updateReviewStats() {
   const c = { post: 0, story: 0, reel: 0 };
   for (const p of state.photos) if (p.format) c[p.format]++;
-  const captioned = state.photos.filter((p) => p.format === "post" && p.caption?.caption).length;
-  $("review-stats").textContent = `${c.post} posts (${captioned} captioned) · ${c.story} stories · ${state.reels.size} reels (${c.reel} frames)`;
+  const low = state.photos.filter((p) => p.format === "post" && p.sort?.lowFit).length;
+  const borders = state.photos.filter((p) => p.format === "post" && p.crop?.mode && p.crop.mode !== "crop").length;
+  $("review-stats").textContent = `${c.post} grid posts in ${state.grid.batches} batches · ${c.story} stories · ${state.reels.size} reels (${c.reel} frames)${low ? ` · ${low} low theme fit` : ""}${borders ? ` · ${borders} with a border` : ""}`;
 }
-
-async function captionJob(what, groups) {
-  const photos = what.photos || [];
-  const reels = what.reels || [];
-  const total = photos.filter((p) => what.regenerate || !p.caption).length + reels.filter((r) => what.regenerate || !r.caption).length;
-  if (!total) {
-    toast("Those already have captions. Use ↻ on a photo to regenerate one.");
-    return;
-  }
-  const signal = startJob();
-  toast(`Writing captions for ${total} item${total === 1 ? "" : "s"}…`, "", 3000);
-  try {
-    await generateCaptions(what, settings, { signal, onProgress: () => {} });
-    toast("Captions ready.");
-  } catch (err) {
-    errorToast(err);
-  } finally {
-    endJob();
-    for (const g of groups) review.renderMonth(g);
-    updateReviewStats();
-  }
-}
-
-$("btn-captions-all").addEventListener("click", () => {
-  const groups = [...new Set(state.photos.filter((p) => p.format).map((p) => p.group))];
-  captionJob(
-    { photos: state.photos.filter((p) => p.format === "post" || p.format === "story"), reels: [...state.reels.values()] },
-    groups
-  );
-});
 
 $("format-tabs").addEventListener("click", (e) => {
   const b = e.target.closest("button[data-format]");
   if (!b) return;
-  for (const x of $("format-tabs").children) x.classList.toggle("active", x === b);
   review.view.filter = b.dataset.format;
+  review.view.selected = -1;
+  syncTabs();
   review.render();
 });
 
-$("post-crop").addEventListener("change", (e) => {
-  review.view.postCrop = e.target.value;
+function setBefore(before) {
+  review.view.before = before;
+  $("btn-before").classList.toggle("active", before);
+  $("btn-after").classList.toggle("active", !before);
   review.render();
+}
+$("btn-before").addEventListener("click", () => setBefore(true));
+$("btn-after").addEventListener("click", () => setBefore(false));
+$("strength").addEventListener("input", (e) => ($("strength-val").textContent = `${e.target.value}%`));
+$("strength").addEventListener("change", (e) => {
+  const v = Number(e.target.value) / 100;
+  review.view.strength = v;
+  setFilterStrength(v);
+  settings.filterStrength = v;
+  saveSettings(settings);
+  review.render();
+});
+
+/* ---------------- crop check dialog ---------------- */
+
+let cropCtx = null;
+
+function openCrop(p) {
+  const m = p.metrics;
+  cropCtx = { p, crop: JSON.parse(JSON.stringify(p.crop || autoCrop(p))), W: m.width, H: m.height };
+  if (!cropCtx.crop.rect) cropCtx.crop.rect = autoCrop(p).rect;
+  $("crop-img").src = p.thumbUrl;
+  $("crop-category").replaceChildren(...Object.entries(CATEGORIES).map(([k, c]) => el("option", { value: k, selected: p.sort?.category === k }, c.label)));
+  const e = effectiveRecipe(p.adjust);
+  $("crop-notes").textContent = [
+    p.sort ? `Score ${p.sort.score}/100 · theme fit ${Math.round(p.sort.themeFit * 100)}%${p.sort.lowFit ? " (low theme fit)" : ""}` : "",
+    p.adjust?.notes?.length ? `Filter auto-adjust: ${p.adjust.notes.join("; ")}.` : "Filter: base recipe, no auto-adjust needed.",
+    `Exposure ${e.exposure >= 0 ? "+" : ""}${e.exposure} · Shadows +${e.shadows} · Highlights ${e.highlights} · Temp +${e.temp}`,
+  ].filter(Boolean).join(" ");
+  const max = Math.min(1, (m.height * 0.8) / m.width);
+  $("crop-zoom").value = Math.round(Math.min(100, (cropCtx.crop.rect.w / max) * 100));
+  $("dlg-crop").showModal();
+  requestAnimationFrame(drawCrop);
+}
+
+function maxCropW() {
+  const { W, H } = cropCtx;
+  return Math.min(1, (H * 0.8) / W);
+}
+
+function drawCrop() {
+  if (!cropCtx) return;
+  const { crop, W, H } = cropCtx;
+  const r = crop.rect;
+  const box = $("crop-box");
+  box.style.left = `${r.x * 100}%`;
+  box.style.top = `${r.y * 100}%`;
+  box.style.width = `${r.w * 100}%`;
+  box.style.height = `${r.h * 100}%`;
+  box.hidden = crop.mode !== "crop";
+  box.querySelector(".crop-safe").style.setProperty("--safe", `${((1 - GRID_SAFE) / 2) * 100}%`);
+  $("crop-stage").style.aspectRatio = `${W} / ${H}`;
+  $("crop-stage").style.width = `min(100%, calc(58vh * ${(W / H).toFixed(4)}))`;
+  for (const b of $("dlg-crop").querySelectorAll("[data-mode]")) b.classList.toggle("active", b.dataset.mode === crop.mode);
+  $("crop-reason").textContent = crop.reason && crop.mode !== "crop" ? `Border suggested: ${crop.reason}.` : crop.reason ? `Note: ${crop.reason}.` : "";
+  updateCropPreview();
+}
+
+let cropPreviewTimer = 0;
+function updateCropPreview() {
+  clearTimeout(cropPreviewTimer);
+  cropPreviewTimer = setTimeout(async () => {
+    const { p, crop } = cropCtx || {};
+    if (!p) return;
+    const tmp = { ...p, crop, key: `${p.key}-crop` };
+    const url = await editedThumb(tmp, { strength: review.view.strength });
+    $("crop-out").src = url;
+    $("crop-grid").src = url;
+  }, 120);
+}
+
+function setCropRect(cx, cy, w) {
+  const { W, H, crop } = cropCtx;
+  const h = (w * W) / (H * 0.8);
+  const x = Math.max(0, Math.min(1 - w, cx - w / 2));
+  const y = Math.max(0, Math.min(1 - h, cy - h / 2));
+  crop.rect = { x, y, w, h };
+  crop.manual = true;
+  drawCrop();
+}
+
+(() => {
+  const stage = $("crop-stage");
+  let drag = null;
+  stage.addEventListener("pointerdown", (e) => {
+    if (!cropCtx || cropCtx.crop.mode !== "crop") return;
+    const r = cropCtx.crop.rect;
+    drag = { x: e.clientX, y: e.clientY, cx: r.x + r.w / 2, cy: r.y + r.h / 2 };
+    stage.setPointerCapture(e.pointerId);
+  });
+  stage.addEventListener("pointermove", (e) => {
+    if (!drag) return;
+    const b = stage.getBoundingClientRect();
+    setCropRect(drag.cx + (e.clientX - drag.x) / b.width, drag.cy + (e.clientY - drag.y) / b.height, cropCtx.crop.rect.w);
+  });
+  const end = () => (drag = null);
+  stage.addEventListener("pointerup", end);
+  stage.addEventListener("pointercancel", end);
+})();
+
+$("crop-zoom").addEventListener("input", (e) => {
+  const r = cropCtx.crop.rect;
+  setCropRect(r.x + r.w / 2, r.y + r.h / 2, (maxCropW() * Number(e.target.value)) / 100);
+});
+
+$("dlg-crop").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-mode]");
+  if (!b || !cropCtx) return;
+  cropCtx.crop.mode = b.dataset.mode;
+  cropCtx.crop.manual = true;
+  drawCrop();
+});
+
+$("btn-crop-auto").addEventListener("click", () => {
+  if (!cropCtx) return;
+  cropCtx.crop = autoCrop(cropCtx.p);
+  $("crop-zoom").value = 100;
+  drawCrop();
+});
+
+$("dlg-crop").addEventListener("close", () => {
+  const ctx = cropCtx;
+  cropCtx = null;
+  if (!ctx || $("dlg-crop").returnValue !== "save") return;
+  const { p, crop } = ctx;
+  p.crop = crop;
+  const cat = $("crop-category").value;
+  if (cat && cat !== p.sort?.category) {
+    p.categoryOverride = cat;
+    sortPhotos([p], { hasMe: state.meDescriptors.length > 0, compareWith: candidatesList() });
+    p.crop = crop; // keep her crop
+  }
+  refreshReview();
 });
 
 /* ---------------- swap / add dialog ---------------- */
@@ -567,9 +725,10 @@ let swapCtx = null;
 
 function openSwap(group, ctx) {
   swapCtx = { group, ...ctx };
+  const where = group ? groupLabel(group) : "best photos not in the grid";
   $("swap-title").textContent = ctx.replacing
-    ? `Swap photo · ${groupLabel(group)}`
-    : `Add ${ctx.format === "reel" ? "reel frame" : ctx.format} · ${groupLabel(group)}`;
+    ? `Swap photo · ${where}`
+    : `Add ${ctx.format === "reel" ? "reel frame" : ctx.format === "post" ? "grid post" : ctx.format} · ${where}`;
   $("swap-show-filtered").checked = false;
   renderSwapGrid();
   $("dlg-swap").showModal();
@@ -577,22 +736,26 @@ function openSwap(group, ctx) {
 
 function renderSwapGrid() {
   const showFiltered = $("swap-show-filtered").checked;
-  let list = swapCandidates(swapCtx.group).filter((p) => showFiltered || p.status === "candidate");
+  const list = swapCtx.group
+    ? swapCandidates(swapCtx.group).filter((p) => showFiltered || p.status === "candidate")
+    : state.photos
+        .filter((p) => p.metrics && p.status !== "out-of-range" && p.format !== "post" && (showFiltered || (p.status === "candidate" && inScope(p, settings))))
+        .sort((a, b) => (b.status === "candidate") - (a.status === "candidate") || (b.sort?.score ?? 0) - (a.sort?.score ?? 0));
   const grid = $("swap-grid");
   if (!list.length) {
-    grid.replaceChildren(el("p", { class: "empty" }, showFiltered ? "No other photos from this month." : "No other good photos this month. Tick the box above to see filtered ones."));
+    grid.replaceChildren(el("p", { class: "empty" }, showFiltered ? "No other photos." : "No other good photos. Tick the box above to see filtered ones."));
     return;
   }
   grid.replaceChildren(
     ...list.slice(0, 200).map((p) => {
       const img = el("img", { src: p.thumbUrl, alt: "", loading: "lazy" });
       const f = el("div", { class: "frame" }, img);
-      if (p.ai) f.append(el("span", { class: "badge" }, `★ ${p.ai.score}`));
+      if (p.sort) f.append(el("span", { class: "badge" }, `${p.sort.score}`));
       return el(
         "button",
         { type: "button", class: "swap-item", onclick: () => choose(p) },
         f,
-        el("small", {}, p.status === "rejected" ? REASONS[p.rejectReason] || "Filtered" : p.ai ? p.ai.note || "Candidate" : "Not scored")
+        el("small", {}, p.status === "rejected" ? REASONS[p.rejectReason] || "Filtered" : CATEGORIES[p.sort?.category]?.label || "Not sorted")
       );
     })
   );
@@ -600,18 +763,18 @@ function renderSwapGrid() {
 
 function choose(p) {
   const { group, replacing, format, reelId } = swapCtx;
-  if (replacing) swap(replacing, p);
+  if (!p.sort && p.metrics) sortPhotos([p], { hasMe: state.meDescriptors.length > 0, compareWith: gridPool(settings) });
+  if (replacing) swap(replacing, p, settings);
   else {
     let id = reelId;
     if (format === "reel" && !id) {
       id = [...state.reels.values()].find((r) => r.group === group)?.id || `${group}-reel1`;
     }
-    placeInto(p, format, id);
-    if (format === "reel" && !state.reels.has(id)) state.reels.set(id, { id, group, caption: null });
+    placeInto(p, format, id, settings);
+    if (format === "reel" && !state.reels.has(id)) state.reels.set(id, { id, group });
   }
   $("dlg-swap").close();
-  review.renderMonth(group);
-  updateReviewStats();
+  refreshReview(format === "post" || replacing?.format === "post" ? null : group);
 }
 
 $("swap-show-filtered").addEventListener("change", renderSwapGrid);
@@ -622,8 +785,9 @@ function openDownload() {
   const years = [...new Set(state.photos.filter((p) => p.format).map((p) => (p.group === "unsorted" ? "unsorted" : p.group.slice(0, 4))))].sort().reverse();
   const scope = $("download-scope");
   scope.replaceChildren(
-    el("option", { value: "all" }, "Everything"),
-    ...years.map((y) => el("option", { value: y }, y === "unsorted" ? "Unsorted" : y))
+    ...(state.grid.order.some(Boolean) ? [el("option", { value: "grid" }, "Grid batches, in order (for Muse)")] : []),
+    el("option", { value: "all" }, "Everything, by month (incl. stories and reels)"),
+    ...years.map((y) => el("option", { value: y }, y === "unsorted" ? "Unsorted, by month" : `${y}, by month`))
   );
   updatePlan();
   $("btn-save-folder").hidden = !canSaveToFolder();
@@ -634,9 +798,13 @@ function openDownload() {
 }
 
 function updatePlan() {
-  const plan = planExport($("download-scope").value);
-  const missing = state.photos.filter((p) => p.format === "post" && !p.caption?.caption).length;
-  $("download-plan").textContent = `${plan.photoCount} photos → ${plan.files.length} files.${missing ? ` ${missing} posts have no caption yet.` : ""}`;
+  const scope = $("download-scope").value;
+  const plan = planExport(scope);
+  $("download-plan").textContent = `${plan.photoCount} photos → ${plan.files.length} files, edited with Bright Travel Diary at ${Math.round(review.view.strength * 100)}%.`;
+  $("download-hint").innerHTML =
+    scope === "grid"
+      ? "Saved as <code>Batch 01 / Carousel 1 / 01-…jpg, 02-…, 03-…</code> (each grid row is a carousel), 4:5 at 1080 × 1350, sRGB JPEG quality 92, plus <code>theme.json</code> with the filter recipe and every photo's adjustments. Originals are not changed."
+      : "Saved as <code>Year / MM - Month / Posts · Stories · Reels</code> (posts 4:5, stories and reels 9:16), plus <code>theme.json</code>. Originals are not changed.";
   return plan;
 }
 
@@ -655,7 +823,11 @@ async function doExport(kind) {
       await exportToFolder(plan, { signal, onProgress });
       $("download-text").textContent = "Saved to the folder you chose.";
     } else if (kind === "library") {
-      const { failed } = await saveToLibrary(plan, {
+      // Grid saves go into their own dated folder so a later save does not overwrite "Batch 01".
+      const scope = $("download-scope").value;
+      const stamp = new Date().toISOString().slice(0, 16).replace("T", " ").replace(":", "-");
+      const libPlan = scope === "grid" ? { ...plan, files: plan.files.map((f) => ({ ...f, path: `Grid ${stamp}/${f.path}` })) } : plan;
+      const { failed } = await saveToLibrary(libPlan, {
         signal,
         onProgress: (d, t) => {
           bar.style.width = `${Math.round((d / t) * 100)}%`;
@@ -668,7 +840,7 @@ async function doExport(kind) {
     } else {
       const blob = await exportToZip(plan, { signal, onProgress });
       const scope = $("download-scope").value;
-      triggerDownload(blob, `instagram-photos-${scope === "all" ? "all" : scope}.zip`);
+      triggerDownload(blob, scope === "grid" ? "bright-travel-diary-grid.zip" : `instagram-photos-${scope}.zip`);
       $("download-text").textContent = `Zip ready (${(blob.size / 1048576).toFixed(1)} MB).`;
     }
   } catch (err) {
@@ -812,6 +984,59 @@ $("dlg-settings").addEventListener("close", async () => {
 $("input-files").addEventListener("change", (e) => onFilesChosen(e.target, "status-device"));
 $("input-folder").addEventListener("change", (e) => onFilesChosen(e.target, "status-device"));
 $("input-takeout").addEventListener("change", (e) => onTakeoutChosen(e.target));
+
+/* ---------------- drag & drop upload (photos, folders, Takeout zips) ---------------- */
+
+async function filesFromDrop(dt) {
+  const items = [...(dt.items || [])].map((i) => i.webkitGetAsEntry?.()).filter(Boolean);
+  if (!items.some((e) => e.isDirectory)) return [...dt.files];
+  const out = [];
+  const walk = async (entry) => {
+    if (entry.isFile) out.push(await new Promise((res, rej) => entry.file(res, rej)));
+    else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      let batch;
+      do {
+        batch = await new Promise((res, rej) => reader.readEntries(res, rej));
+        for (const e of batch) await walk(e);
+      } while (batch.length);
+    }
+  };
+  for (const e of items) await walk(e);
+  return out;
+}
+
+(() => {
+  const zone = $("dropzone");
+  let depth = 0;
+  const onImport = () => !$("screen-import").hidden;
+  window.addEventListener("dragenter", (e) => {
+    if (!onImport() || !e.dataTransfer?.types?.includes("Files")) return;
+    depth++;
+    zone.classList.add("over");
+  });
+  window.addEventListener("dragleave", () => {
+    if (--depth <= 0) {
+      depth = 0;
+      zone.classList.remove("over");
+    }
+  });
+  window.addEventListener("dragover", (e) => {
+    if (onImport() && e.dataTransfer?.types?.includes("Files")) e.preventDefault();
+  });
+  window.addEventListener("drop", async (e) => {
+    if (!onImport() || !e.dataTransfer?.files?.length) return;
+    e.preventDefault();
+    depth = 0;
+    zone.classList.remove("over");
+    if (busy) return toast("Please wait for the current task to finish.");
+    const files = await filesFromDrop(e.dataTransfer);
+    const zips = files.filter((f) => /\.zip$/i.test(f.name));
+    const images = files.filter((f) => !/\.zip$/i.test(f.name));
+    if (images.length) await onFilesChosen({ files: images, set value(_) {} }, "status-device");
+    if (zips.length) await onTakeoutChosen({ files: zips, set value(_) {} });
+  });
+})();
 $("btn-google").addEventListener("click", onGoogle);
 $("btn-organize").addEventListener("click", runOrganize);
 $("btn-build").addEventListener("click", runBuild);
@@ -844,6 +1069,12 @@ window.addEventListener("beforeunload", (e) => {
     e.returnValue = "";
   }
 });
+
+review.view.strength = settings.filterStrength || 1;
+setFilterStrength(review.view.strength);
+$("strength").value = Math.round(review.view.strength * 100);
+$("strength-val").textContent = `${$("strength").value}%`;
+state.grid.batches = settings.gridBatches || 4;
 
 checkBackend();
 refreshImportSummary();

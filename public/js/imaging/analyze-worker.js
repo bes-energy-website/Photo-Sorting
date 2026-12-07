@@ -10,7 +10,7 @@ async function decode(blob) {
 }
 
 self.onmessage = async (e) => {
-  const { id, type, blob, focal, corr, outputs } = e.data;
+  const { id, type, blob, job } = e.data;
   try {
     if (type === "ping") {
       self.postMessage({ id, ok: typeof OffscreenCanvas !== "undefined" && typeof createImageBitmap !== "undefined" });
@@ -22,7 +22,7 @@ self.onmessage = async (e) => {
         const res = await analyzeBitmap(bitmap);
         self.postMessage({ id, ok: true, ...res });
       } else if (type === "render") {
-        const blobs = await renderOutputs(bitmap, focal, corr, outputs);
+        const blobs = await renderOutputs(bitmap, job);
         self.postMessage({ id, ok: true, blobs });
       }
     } finally {

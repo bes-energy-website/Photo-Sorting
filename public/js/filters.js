@@ -1,4 +1,4 @@
-// Step 1 selection: free, local filters applied before any AI call.
+// Quality check (on this device): screenshots, low resolution, too dark / overexposed, blurry, duplicates.
 
 import { hamming } from "./imaging/core.js";
 

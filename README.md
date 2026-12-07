@@ -1,11 +1,11 @@
 # Photo Organizer
 
-A mobile-friendly web app that finds the Instagram-worthy photos from the last 5 years, sorts them by **Year > Month**, finds the photos **you** are in, then (once you say what you want to make) builds **Posts, Stories and Reels**, edits them to Instagram sizes and writes a caption for each. Nothing is ever posted to Instagram.
+A mobile-friendly web app that sorts a large photo backlog for Instagram (theme: **Bright Travel Diary**), on the device: quality check, classify, score 0-100, build a balanced profile grid in **batches of 9** (3 carousels of 3), crop to **4:5**, apply **one** locked filter, and download in posting order with a `theme.json` for the editor (Muse). It does **not** write captions and never posts to Instagram.
 
 - **Live at:** https://photo-sorting.afsana-mahmud-bes.workers.dev (free Cloudflare address, no custom domain)
 - **One Cloudflare Worker** (`photo-sorting`) serves the static site (`public/`) and the API (`/api/*`, code in `worker/`). It is deployed automatically from GitHub on every push to `main`.
 - **Login:** the app's own plain email + password sign-in (no third-party login page), accounts in Cloudflare D1, same approach as operations.waysos.com.
-- **Storage:** sorted photos and captions can be saved to Cloudflare R2 (**My library**), in a private folder per login.
+- **Storage:** edited photos can be saved to Cloudflare R2 (**My library**), in a private folder per login. This is the only time photos leave the device, and only when you press that button.
 - **Secrets:** only in Cloudflare (never in code).
 
 ---
@@ -14,36 +14,34 @@ A mobile-friendly web app that finds the Instagram-worthy photos from the last 5
 
 | Step | Where it runs | What happens |
 |---|---|---|
-| 1. Import | Browser | Google Photos (Picker API), iPhone/device photos (file picker), or Google Takeout zips |
-| 2. Dates | Browser | EXIF date taken → Takeout JSON / Google `createTime` → file date → **Unsorted** |
-| 3. Range | Browser | Keeps the last 5 years (adjustable). Groups by Year > Month |
-| 4. Free filters | Browser (Web Workers) | Removes screenshots, images saved from other apps, too dark/overexposed, blurry, under 1080 px wide, duplicates and near-duplicates (perceptual hash, sharpest kept) |
-| 5. People (optional) | Browser only | On-device face matching groups repeated faces; you tap "That's me" (or upload a selfie). Each photo becomes *with me / other people / no people* |
-| 6. Plan | You | **"What do you want to make?"**: Posts / Stories / Reels with a count per month, and which people categories to use. Nothing is built before you confirm |
-| 7. AI scoring | Worker → Claude | Only for photos in your chosen categories. Scores 1-10 and flags receipts, documents, screenshots and private images. Each photo is scored once (cached in the browser and in Workers KV) |
-| 8. Selection | Browser | Best photos become posts; stories and reels are filled from the best remaining photos, with vertical shots preferred for 9:16 |
-| 9. Edit | Browser | Smart crop (centred on faces or detail) to 4:5 + 1:1 (posts) and 9:16 (stories/reel frames), plus the same light colour correction on every photo |
-| 10. Captions | Worker → Claude | For everything, one year, one month, or one photo/reel (regenerate any time). Editable |
-| 11. Download / save | Browser → R2 | Zip (any browser, incl. iPhone), straight into a folder (desktop Chrome/Edge), or **Save to my library** in Cloudflare |
+| 1. Upload | Browser | Drag and drop (photos, folders, Takeout zips), multi-select from the phone, Google Photos (Picker API) or Google Takeout zips |
+| 2. Dates | Browser | EXIF date taken → Takeout JSON / Google `createTime` → file date → **Unsorted**. GPS from EXIF or Takeout JSON; favourites (♥) from Takeout JSON |
+| 3. Quality check | Browser (Web Workers) | Removes screenshots, images saved from other apps, very dark / overexposed, blurry, under 1080 px wide, exact duplicates and bursts (perceptual hash; the sharpest of each burst is kept) |
+| 4. People | Browser only | On-device face matching; tap "That's me" so portraits of you are told apart from other people. If you skip it, faces are still found and every clear face photo counts as yours |
+| 5. Classify | Browser | Portrait of her · Portrait with friends · Wide landscape · Action · Close-up / detail · Sunset / silhouette (rules on faces, sky/colour statistics, subject size and depth of field; see `js/sorter.js`). Can be changed per photo in the crop dialog |
+| 6. Score 0-100 | Browser | Sharpness 25 · face/subject in focus 20 · exposure 15 · theme fit 15 · resolution 10 · favourite 10 · uniqueness 5 |
+| 7. Grid | Browser | Batches of 9; each row is a carousel of 3 with one portrait of her, one wide landscape, one close-up or action (the order rotates per row). Diversity pass: no two neighbours (left/right, above/below, previous post) share blue sky, beach, dark forest, silhouette, sunset, dark or grey, and no near-identical frames. Shown as a 3-column 3:4 grid: drag (or tap two photos) to swap, move to the next batch, remove, ♥ favourite, re-sort. Manual placements are kept |
+| 8. Trips | Browser | Second view: photos grouped by trip (new trip after 36 h without photos or a > 150 km GPS jump), with the country from GPS (offline: Bangladesh / Canada / USA, otherwise coordinates). Build the grid from one trip at a time |
+| 9. Crop | Browser | 4:5 (1080 × 1350). Smart crop keeps faces with hair, shoulders and an estimate of the body down to the feet; photos without people centre on the subject. If heads, a group or a full body cannot fit, a blur border is used instead (white border also available). Crop check dialog: drag the 4:5 box, size slider, 3:4 safe-zone lines |
+| 10. Filter | Browser | **Bright Travel Diary**, one locked recipe (Temp +4, Exposure +0.20, Contrast +10, Highlights −18, Shadows +25, Whites +10, Vibrance +15, Saturation +5, Clarity +8). Per photo only: dark → shadows/exposure lifted; bright or blue → highlights and blue saturation down; sunset → no extra warmth; orange/red (skin) never saturated. Before/After toggle, strength 70-100 %. "Low theme fit" flag when colours clash with the palette |
+| 11. Download / save | Browser → (R2 only if chosen) | Zip (any browser, incl. iPhone), straight into a folder (desktop Chrome/Edge), or **Save to my library**. Stories and reels (9:16) are still available per month |
 
 ### Download layout
 
 ```
-2024/
-  07 - July/
-    Posts/    2024-07-04_IMG_1234_4x5.jpg, 2024-07-04_IMG_1234_1x1.jpg, 2024-07-04_IMG_1234.txt
-    Stories/  2024-07-15_IMG_1290_9x16.jpg, 2024-07-15_IMG_1290.txt
-    Reels/
-      Reel 1/ 01_..._9x16.jpg, 02_..._9x16.jpg, ..., caption.txt
-Unsorted/ ...
-captions.csv     (index of every file, caption, hashtags, AI score and date)
+Batch 01/
+  Carousel 1/  01-2024-07-04_IMG_1234.jpg, 02-....jpg, 03-....jpg     (row 1 of the batch)
+  Carousel 2/  01-..., 02-..., 03-...
+  Carousel 3/  01-..., 02-..., 03-...
+Batch 02/ ...
+theme.json     recipe, filter strength, auto-adjust rules, and per photo: category, score, crop, adjustments used
 ```
 
-Reels are exported as numbered 1080 × 1920 frames plus one caption. Load the frames into Instagram's reel editor. The app does not render an MP4.
+All files are 1080 × 1350 JPEG (sRGB, quality 92). Originals are never changed. "By month" downloads use `Year / MM - Month / Posts · Stories · Reels` and also include `theme.json`. Reels are numbered 1080 × 1920 frames; the app does not render an MP4.
 
 ### Privacy
 
-- Photos are analysed in the browser. Only small previews (512 px) of photos in your chosen categories go to **your** Worker and the Claude API, for scoring and captions.
+- Sorting, scoring, cropping and the filter all run in the browser. No photo or preview is sent to any server, unless you press **Save to my library**. (Google Photos picks are downloaded from Google through the Worker relay; nothing is stored.)
 - Face matching runs entirely in the browser (face-api / TensorFlow.js). Face data is never sent anywhere. Your own face reference is kept on the device only if you tick **Settings > Remember my face**. **Forget my face** removes it.
 - Google sign-in happens in the browser. The Worker relays the access token to Google and never stores it.
 
@@ -57,14 +55,16 @@ public/                 Static site (served by the Worker's ASSETS binding)
   index.html, config.js, _headers, css/, js/
   login/index.html      plain sign-in page
   js/sources/           gphotos.js (Picker API), files.js (iPhone/device), takeout.js (zip + JSON)
-  js/imaging/           core.js (blur, exposure, pHash, crop, colour), analyzer.js + analyze-worker.js
+  js/imaging/           core.js (blur, exposure, pHash, colour stats, 4:5 smart crop, Bright Travel Diary filter), analyzer.js + analyze-worker.js
+  js/sorter.js          classify, score 0-100, diversity, batches of 9 / carousels of 3, trips
   js/faces.js           on-device face detection, clustering and matching
-  js/pipeline.js        dates → filters → scoring → posts/stories/reels → captions
+  js/pipeline.js        dates → quality check → sort → grid (posts) + stories/reels; grid edits
+  js/feed.js            on-screen 4:5 previews with the filter (Before/After, strength)
   js/library.js         My library (R2): save, browse, download, delete
   js/review.js, download.js, app.js
   vendor/               exifr, zip.js, heic2any, face-api + models (see THIRD_PARTY_LICENSES.md)
 worker/
-  src/index.js          API: Claude scoring/captions, Google Photos relay, library (R2)
+  src/index.js          API: Google Photos relay, library (R2); /api/score and /api/caption remain but the app no longer calls them
   src/access.js         sign-in: accounts, passwords, sessions (D1)
   wrangler.toml         local development only
 ```
@@ -129,8 +129,8 @@ npx wrangler dev                    # site + API on http://localhost:8787 with a
 ## Settings
 
 - **Date range:** last 1/3/5/10 years or custom from/to; include or skip undated (Unsorted) photos.
-- **Plan screen** (after sorting): Posts / Stories / Reels per month, photos per reel, and which people categories to use.
-- **Captions:** tone, language, hashtags per post, hashtags always added, optional account description, emoji on/off.
+- **Plan screen** (after sorting): grid batches of 9, one trip or all, stories / reels per month, and which people categories to use.
+- **Review screen:** Before/After and filter strength (70-100 %, remembered).
 - **Advanced filters:** minimum width (default 1080), blur threshold, dark/overexposed limits, near-duplicate distance, camera-data rule.
 - **Access code:** needed only if you set `APP_ACCESS_CODE` on the Worker.
 
@@ -141,5 +141,8 @@ npx wrangler dev                    # site + API on http://localhost:8787 with a
 - **HEIC** files picked on desktop Chrome or Edge are converted in the browser (slower). Safari reads them natively.
 - **Face matching** loads about 12 MB of models once. It needs faces at least about 40 px tall in a 1280 px image, so tiny background faces are ignored. Very different looks (sunglasses, masks) may form a separate group; tap every group that is you. Speed depends on the device's GPU. In testing without GPU acceleration it took about 2 s per photo; devices with a GPU should be faster, but this hasn't been measured on a phone yet.
 - **Large libraries:** everything stays in the browser tab. Up to a few thousand photos per run is comfortable on a phone; use a desktop for very large Takeout archives.
-- **AI cost:** scoring uses one Claude request per 6 photos, and only for photos in the categories you choose. Captions use one request per 4 photos or per reel.
-- Only signed-in users can reach the site or the API, so nobody else can spend your Claude credit.
+- **Classification is rule-based** (no AI, nothing uploaded). Faces decide the portrait classes reliably; "action" (skydiving, motorbike, boat) is recognised from a small subject against open sky or water, so a motorbike on a road will usually be called a landscape. Fix any photo in the crop dialog (Category).
+- **Feet and hands** are not detected; the crop estimates the body from face size (about 7 face-heights) and switches to a blur border when it would cut it. Check full-body shots in the crop dialog.
+- **Favourites** come from Takeout (`favorited`) or the ♥ button. The Google Photos picker and iPhone file picker do not pass favourites, and Google Photos downloads have no GPS, so those photos are grouped into trips by date only.
+- **Thresholds** (dark/bright, blue, sunset, theme fit 0.4, similarity) were tuned on generated test images and need checking on real photos.
+- Only signed-in users can reach the site or the API.

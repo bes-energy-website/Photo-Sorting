@@ -1,83 +1,233 @@
-// Review screen: Year > Month, with Posts, Stories and Reels per month.
+// Review screen.
+//  Grid:   the Instagram profile grid preview, batch by batch (3:4 tiles; each row is a carousel of 3).
+//          Drag (or tap one, then another) to swap, move to the next batch, remove, crop.
+//  Trips:  photos grouped by trip (date gaps and GPS), to build the grid from one trip at a time.
+//  All / Posts / Stories / Reels: the Year > Month view.
 
-import { state, groupsInOrder, selected, reelFrames, photosInGroup, saveCaption, saveReelCaption } from "./pipeline.js";
+import { state, groupsInOrder, selected, reelFrames, photosInGroup, gridPhotos } from "./pipeline.js";
+import { CATEGORIES, gridWarnings, tripLabel, slotType } from "./sorter.js";
 import { REASONS } from "./filters.js";
 import { el, groupLabel, fmtDate } from "./util.js";
+import { editedThumb } from "./feed.js";
 
 const FORMAT_LABEL = { post: "Posts", story: "Stories", reel: "Reels" };
+const SLOT_HINT = { P: "Her", L: "Landscape", D: "Close-up / action" };
 
 export function createReview(root, handlers) {
-  const view = { filter: "all", postCrop: "45" };
+  const view = { filter: "grid", strength: 1, before: false, selected: -1 };
 
-  function focalPos(p) {
-    const f = p.metrics?.focal || { x: 0.5, y: 0.5 };
-    return `${(f.x * 100).toFixed(1)}% ${(f.y * 100).toFixed(1)}%`;
+  function thumbInto(img, p) {
+    editedThumb(p, { strength: view.strength, before: view.before }).then((u) => {
+      if (u) img.src = u;
+    });
   }
 
-  function frame(p, ratioClass) {
-    const img = el("img", { src: p.thumbUrl, alt: p.name, loading: "lazy", decoding: "async" });
-    img.style.objectPosition = focalPos(p);
-    const f = el("div", { class: `frame ${ratioClass}` }, img);
-    if (p.ai) f.append(el("span", { class: "badge" }, `★ ${p.ai.score}`));
+  function badges(f, p) {
+    if (p.sort) {
+      f.append(el("span", { class: "badge" }, CATEGORIES[p.sort.category]?.short || ""));
+      f.append(el("span", { class: "badge right" }, String(p.sort.score)));
+    }
     if (p.status === "rejected") f.append(el("span", { class: "badge right warn" }, REASONS[p.rejectReason] || "Filtered"));
-    if (p.people === "me") f.append(el("span", { class: "badge me" }, "You"));
+  }
+
+  function frame(p, ratioClass = "", { lowBadge = true } = {}) {
+    const img = el("img", { src: p.thumbUrl, alt: p.name, loading: "lazy", decoding: "async" });
+    thumbInto(img, p);
+    const f = el("div", { class: `frame ${ratioClass}` }, img);
+    badges(f, p);
+    if (lowBadge && p.sort?.lowFit) f.append(el("span", { class: "badge low" }, "Low theme fit"));
     return f;
   }
 
-  const debounce = (fn, ms = 600) => {
-    let t;
-    return (...a) => {
-      clearTimeout(t);
-      t = setTimeout(() => fn(...a), ms);
-    };
-  };
+  /* ---------------- Grid ---------------- */
 
-  function captionEditors(getCaption, setCaption, persist, placeholder) {
-    const c = getCaption() || { caption: "", hashtags: [] };
-    const save = debounce(persist);
-    const text = el("textarea", { rows: 3, placeholder, "aria-label": "Caption" });
-    text.value = c.caption || "";
-    const tags = el("textarea", { rows: 2, class: "tags", placeholder: "#hashtags", "aria-label": "Hashtags" });
-    tags.value = (c.hashtags || []).join(" ");
-    const update = () => {
-      setCaption({
-        caption: text.value.trim(),
-        hashtags: tags.value.split(/\s+/).filter(Boolean).map((h) => (h.startsWith("#") ? h : `#${h}`)),
-      });
-      save();
-    };
-    text.addEventListener("input", update);
-    tags.addEventListener("input", update);
-    return [text, tags];
+  function gridTile(p, i, warnings) {
+    const r = Math.floor((i % 9) / 3) + 1;
+    const slide = (i % 3) + 1;
+    if (!p) {
+      return el(
+        "div",
+        { class: "grid-tile empty", dataset: { i }, ondragover: (e) => e.preventDefault(), ondrop: (e) => drop(e, i) },
+        el("div", { class: "frame r34" }, el("span", { class: "slot-hint" }, `Empty · wants ${SLOT_HINT[slotType(i)]}`))
+      );
+    }
+    const f = frame(p, "r34", { lowBadge: false });
+    f.append(el("span", { class: "badge pos" }, `C${r}·${String(slide).padStart(2, "0")}`));
+    const notes = [];
+    if (p.sort?.lowFit) notes.push("Low theme fit");
+    if (p.crop?.mode && p.crop.mode !== "crop") notes.push("Border");
+    if (warnings.has(p.key)) notes.push("Similar");
+    if (p.favorite) notes.push("♥");
+    if (notes.length) f.append(el("span", { class: "badge note" }, notes.join(" · ")));
+    const tile = el(
+      "div",
+      {
+        class: `grid-tile${view.selected === i ? " selected" : ""}`,
+        draggable: "true",
+        dataset: { i, key: p.key },
+        title: [
+          `${CATEGORIES[p.sort?.category]?.label || ""} · score ${p.sort?.score ?? "–"} · ${fmtDate(p.date)}`,
+          p.crop?.mode && p.crop.mode !== "crop" ? `${p.crop.mode === "white" ? "White" : "Blur"} border${p.crop.reason ? `: ${p.crop.reason}` : ""}` : "",
+          warnings.get(p.key) || "",
+          p.sort?.lowFit ? "Low theme fit: colours clash with the Bright Travel Diary palette" : "",
+        ].filter(Boolean).join("\n"),
+        ondragstart: (e) => {
+          e.dataTransfer.setData("text/plain", String(i));
+          e.dataTransfer.effectAllowed = "move";
+        },
+        ondragover: (e) => e.preventDefault(),
+        ondrop: (e) => drop(e, i),
+      },
+      el("div", { class: "tile-hit", role: "button", tabindex: "0", "aria-label": "Select to swap", onclick: () => tap(i), onkeydown: (e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), tap(i)) }, f),
+      el(
+        "div",
+        { class: "tile-actions" },
+        el("button", { type: "button", class: `btn ghost small${p.favorite ? " on" : ""}`, title: "Favourite (adds to the score)", onclick: () => handlers.onFavorite(p) }, "♥"),
+        el("button", { type: "button", class: "btn ghost small", title: "Crop check", onclick: () => handlers.onCrop(p) }, "Crop"),
+        el("button", { type: "button", class: "btn ghost small", title: "Move to the next batch", onclick: () => handlers.onGridNext(i) }, "Next ⤵"),
+        el("button", { type: "button", class: "btn ghost small danger", title: "Remove (the slot is refilled)", onclick: () => handlers.onGridRemove(i) }, "✕")
+      )
+    );
+    return tile;
   }
 
+  function drop(e, i) {
+    e.preventDefault();
+    const from = Number(e.dataTransfer.getData("text/plain"));
+    if (Number.isFinite(from) && from !== i) handlers.onGridSwap(from, i);
+  }
+
+  // Touch-friendly: tap one photo, then another to swap them.
+  function tap(i) {
+    if (view.selected < 0) {
+      view.selected = i;
+      render();
+    } else {
+      const from = view.selected;
+      view.selected = -1;
+      if (from !== i) handlers.onGridSwap(from, i);
+      else render();
+    }
+  }
+
+  function gridView() {
+    const tiles = gridPhotos();
+    const warnings = gridWarnings(state.grid.order, state.byKey);
+    const trip = state.tripScope === "all" ? null : state.trips.find((t) => t.id === state.tripScope);
+    const wrap = el("section", { class: "feed" });
+    wrap.append(
+      el(
+        "div",
+        { class: "month-head" },
+        el(
+          "p",
+          { class: "muted" },
+          tiles.length
+            ? `${tiles.filter(Boolean).length} photos in ${state.grid.batches} batches of 9${trip ? ` from ${tripLabel(trip)}` : ""}. Each row is a carousel of 3 (her · landscape · close-up/action). Tiles show the 3:4 grid crop of the 4:5 export. Drag to swap, or tap one photo then another.`
+            : "Grid posts are switched off on the plan screen."
+        ),
+        el(
+          "div",
+          { class: "month-actions" },
+          trip ? el("button", { class: "btn ghost small", onclick: () => handlers.onTrip("all") }, "Use all trips") : null,
+          el("button", { class: "btn ghost small", title: "Re-run the auto-sort (drops your manual placements)", onclick: () => handlers.onResort() }, "Re-sort"),
+          el("button", { class: "btn ghost small", onclick: () => handlers.onAddBatch() }, "+ Batch")
+        )
+      )
+    );
+    const sel = view.selected >= 0 ? tiles[view.selected] : null;
+    if (sel) {
+      const i = view.selected;
+      const clear = (fn) => () => {
+        view.selected = -1;
+        fn();
+      };
+      wrap.append(
+        el(
+          "div",
+          { class: "select-bar" },
+          el("span", {}, `${CATEGORIES[sel.sort?.category]?.short || "Photo"} · ${sel.sort?.score ?? ""} — tap another photo to swap, or:`),
+          el(
+            "div",
+            { class: "month-actions" },
+            el("button", { type: "button", class: `btn ghost small${sel.favorite ? " on" : ""}`, onclick: clear(() => handlers.onFavorite(sel)) }, "♥ Favourite"),
+            el("button", { type: "button", class: "btn ghost small", onclick: clear(() => handlers.onCrop(sel)) }, "Crop"),
+            el("button", { type: "button", class: "btn ghost small", onclick: clear(() => handlers.onGridNext(i)) }, "Next batch"),
+            el("button", { type: "button", class: "btn ghost small danger", onclick: clear(() => handlers.onGridRemove(i)) }, "Remove"),
+            el("button", { type: "button", class: "btn ghost small", onclick: clear(render) }, "Cancel")
+          )
+        )
+      );
+    }
+    for (let b = 0; b * 9 < tiles.length; b++) {
+      const batch = tiles.slice(b * 9, b * 9 + 9);
+      wrap.append(
+        el(
+          "div",
+          { class: "batch" },
+          el("h3", {}, `Batch ${b + 1}`, el("span", { class: "counts" }, `${batch.filter(Boolean).length} of 9 · carousels C1–C3`)),
+          el("div", { class: "feed-grid" }, batch.map((p, k) => gridTile(p, b * 9 + k, warnings)))
+        )
+      );
+    }
+    return wrap;
+  }
+
+  /* ---------------- Trips ---------------- */
+
+  function tripsView() {
+    const wrap = el("section", { class: "feed" });
+    const good = (t) => t.keys.map((k) => state.byKey.get(k)).filter((p) => p && p.status === "candidate");
+    wrap.append(
+      el(
+        "div",
+        { class: "month-head" },
+        el("p", { class: "muted" }, "Photos grouped by trip: a new trip starts after 36 hours without photos or when the location jumps more than 150 km (when GPS is in the photo). Build the grid from one trip at a time."),
+        el("div", { class: "month-actions" }, el("button", { class: `btn small ${state.tripScope === "all" ? "primary" : "ghost"}`, onclick: () => handlers.onTrip("all") }, "All trips"))
+      )
+    );
+    const trips = state.trips.filter((t) => good(t).length);
+    if (!trips.length) wrap.append(el("p", { class: "empty" }, "No trips yet."));
+    for (const t of trips) {
+      const photos = good(t).sort((a, b) => (b.sort?.score ?? 0) - (a.sort?.score ?? 0));
+      const active = state.tripScope === t.id;
+      wrap.append(
+        el(
+          "div",
+          { class: `trip${active ? " active" : ""}` },
+          el(
+            "div",
+            { class: "month-head" },
+            el("strong", {}, tripLabel(t), el("span", { class: "counts" }, `${photos.length} good photos`)),
+            el("button", { class: `btn small ${active ? "primary" : "ghost"}`, onclick: () => handlers.onTrip(t.id) }, active ? "In the grid" : "Build grid from this trip")
+          ),
+          el("div", { class: "trip-strip" }, photos.slice(0, 10).map((p) => el("img", { src: p.thumbUrl, alt: "", loading: "lazy" })))
+        )
+      );
+    }
+    return wrap;
+  }
+
+  /* ---------------- Year > Month ---------------- */
+
   function formatSelect(p) {
-    const sel = el(
+    return el(
       "select",
       { "aria-label": "Format", onchange: (e) => handlers.onFormat(p, e.target.value) },
       ...["post", "story", "reel"].map((f) => el("option", { value: f, selected: p.format === f }, FORMAT_LABEL[f].replace(/s$/, "")))
     );
-    return sel;
   }
 
-  function photoCard(p, { withCaption = true, compact = false } = {}) {
-    const ratio = p.format === "post" ? (view.postCrop === "11" ? "r11" : "") : "r916";
+  function photoCard(p, { compact = false } = {}) {
+    const ratio = p.format === "post" ? "" : "r916";
     const body = el(
       "div",
       { class: "card-body" },
       el("div", { class: "card-meta" }, el("span", {}, fmtDate(p.date)), formatSelect(p)),
-      withCaption
-        ? captionEditors(
-            () => p.caption,
-            (c) => (p.caption = c),
-            () => saveCaption(p),
-            p.format === "story" ? "Story text (optional)" : "Caption"
-          )
-        : null,
       el(
         "div",
         { class: "card-actions" },
-        withCaption ? el("button", { class: "btn ghost small", title: "Regenerate caption", onclick: () => handlers.onRegen(p) }, "↻ Caption") : null,
+        p.format === "post" ? el("button", { class: "btn ghost small", onclick: () => handlers.onCrop(p) }, "Crop") : null,
         el("button", { class: "btn ghost small", onclick: () => handlers.onSwap(p) }, "Swap"),
         el("button", { class: "btn ghost small danger", onclick: () => handlers.onRemove(p) }, compact ? "✕" : "Remove")
       )
@@ -87,13 +237,6 @@ export function createReview(root, handlers) {
 
   function reelBlock(reel, index) {
     const frames = reelFrames(reel.id);
-    const strip = el("div", { class: "reel-strip" }, frames.map((p) => photoCard(p, { withCaption: false, compact: true })));
-    const [text, tags] = captionEditors(
-      () => reel.caption,
-      (c) => (reel.caption = c),
-      () => saveReelCaption(reel),
-      "Reel caption"
-    );
     return el(
       "div",
       { class: "reel" },
@@ -101,15 +244,9 @@ export function createReview(root, handlers) {
         "div",
         { class: "month-head" },
         el("strong", {}, `Reel ${index + 1}`, el("span", { class: "counts" }, `${frames.length} frames`)),
-        el(
-          "div",
-          { class: "month-actions" },
-          el("button", { class: "btn ghost small", onclick: () => handlers.onAdd(reel.group, "reel", reel.id) }, "+ Frame"),
-          el("button", { class: "btn ghost small", onclick: () => handlers.onReelRegen(reel) }, "↻ Caption")
-        )
+        el("div", { class: "month-actions" }, el("button", { class: "btn ghost small", onclick: () => handlers.onAdd(reel.group, "reel", reel.id) }, "+ Frame"))
       ),
-      strip,
-      el("div", { class: "reel-caption" }, text, tags)
+      el("div", { class: "reel-strip" }, frames.map((p) => photoCard(p, { compact: true })))
     );
   }
 
@@ -117,7 +254,7 @@ export function createReview(root, handlers) {
     const posts = selected(group, "post");
     const stories = selected(group, "story");
     const reels = [...state.reels.values()].filter((r) => r.group === group && reelFrames(r.id).length);
-    const counts = `${posts.length} posts · ${stories.length} stories · ${reels.length} reel${reels.length === 1 ? "" : "s"}`;
+    const counts = `${posts.length} grid posts · ${stories.length} stories · ${reels.length} reel${reels.length === 1 ? "" : "s"}`;
     const sec = el(
       "section",
       { class: "month", id: `month-${group}` },
@@ -125,18 +262,13 @@ export function createReview(root, handlers) {
         "div",
         { class: "month-head" },
         el("h3", {}, groupLabel(group), el("span", { class: "counts" }, counts)),
-        el(
-          "div",
-          { class: "month-actions" },
-          el("button", { class: "btn ghost small", onclick: () => handlers.onAdd(group, view.filter === "all" ? "post" : view.filter) }, "+ Add photo"),
-          el("button", { class: "btn ghost small", onclick: () => handlers.onGroupCaptions([group]) }, "Captions for month")
-        )
+        el("div", { class: "month-actions" }, el("button", { class: "btn ghost small", onclick: () => handlers.onAdd(group, view.filter === "all" ? "post" : view.filter) }, "+ Add photo"))
       )
     );
     const show = (f) => view.filter === "all" || view.filter === f;
     if (show("post")) {
-      sec.append(el("div", { class: "fmt-title" }, "Posts"));
-      sec.append(posts.length ? el("div", { class: "cards" }, posts.map((p) => photoCard(p))) : el("p", { class: "empty" }, "No posts this month."));
+      sec.append(el("div", { class: "fmt-title" }, "Grid posts (4:5)"));
+      sec.append(posts.length ? el("div", { class: "cards" }, posts.map((p) => photoCard(p))) : el("p", { class: "empty" }, "No grid posts from this month."));
     }
     if (show("story")) {
       sec.append(el("div", { class: "fmt-title" }, "Stories"));
@@ -156,9 +288,11 @@ export function createReview(root, handlers) {
 
   function render() {
     root.replaceChildren();
-    const groups = groupsInOrder().filter((g) => hasContent(g) || photosInGroup(g).some((p) => p.status === "candidate"));
+    if (view.filter === "grid") return root.append(gridView());
+    if (view.filter === "trips") return root.append(tripsView());
+    const groups = groupsInOrder().filter((g) => hasContent(g));
     if (!groups.length) {
-      root.append(el("p", { class: "empty" }, "No photos selected. Adjust the settings or import more photos."));
+      root.append(el("p", { class: "empty" }, "Nothing selected here. Adjust the plan or import more photos."));
       return;
     }
     const years = new Map();
@@ -168,32 +302,14 @@ export function createReview(root, handlers) {
       years.get(y).push(g);
     }
     for (const [year, gs] of years) {
-      const det = el(
-        "details",
-        { class: "year", open: true },
-        el(
-          "summary",
-          {},
-          el("span", {}, year),
-          el(
-            "button",
-            {
-              class: "btn ghost small",
-              onclick: (e) => {
-                e.preventDefault();
-                handlers.onGroupCaptions(gs);
-              },
-            },
-            "Captions for year"
-          )
-        )
-      );
+      const det = el("details", { class: "year", open: true }, el("summary", {}, el("span", {}, year)));
       gs.forEach((g) => det.append(monthSection(g)));
       root.append(det);
     }
   }
 
   function renderMonth(group) {
+    if (view.filter === "grid" || view.filter === "trips") return render();
     const old = root.querySelector(`#month-${CSS.escape(group)}`);
     if (old) old.replaceWith(monthSection(group));
     else render();

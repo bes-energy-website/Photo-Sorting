@@ -294,7 +294,7 @@ function clampInt(v, lo, hi) {
 const EMAIL_RE = /^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}$/;
 // Year/Month/Format/... paths produced by the frontend, e.g. "2024/07 - July/Posts/x_4x5.jpg"
 const LIB_PATH_RE = /^(?!.*\.\.)[A-Za-z0-9 _\-()./]{1,300}$/;
-const LIB_TYPES = { jpg: "image/jpeg", jpeg: "image/jpeg", txt: "text/plain; charset=utf-8", csv: "text/csv; charset=utf-8" };
+const LIB_TYPES = { jpg: "image/jpeg", jpeg: "image/jpeg", txt: "text/plain; charset=utf-8", csv: "text/csv; charset=utf-8", json: "application/json; charset=utf-8" };
 const MAX_LIB_FILE = 25 * 1024 * 1024;
 
 async function handleLibrary(request, env, url, path, cors, email) {
@@ -332,7 +332,7 @@ async function handleLibrary(request, env, url, path, cors, email) {
       });
     }
     if (request.method === "PUT") {
-      if (!LIB_TYPES[ext]) throw new HttpError(400, "Only .jpg, .txt and .csv files can be saved");
+      if (!LIB_TYPES[ext]) throw new HttpError(400, "Only .jpg, .txt, .csv and .json files can be saved");
       const len = Number(request.headers.get("content-length") || 0);
       if (len > MAX_LIB_FILE) throw new HttpError(413, "File too large");
       const body = await request.arrayBuffer();
