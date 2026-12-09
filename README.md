@@ -107,7 +107,7 @@ worker/
 5. Copy the **Client ID** (ends in `.apps.googleusercontent.com`) into the Worker: **Settings > Variables and Secrets > Add > Text**, name `GOOGLE_CLIENT_ID`. It takes effect immediately.
 6. To let people other than your test users sign in, publish the app (**Audience > Publish app**). Google may require verification for the Photos scope before that.
 
-Using it: tap **Connect & pick photos** and sign in. The second tap (**Pick photos**) opens Google's picker. Choose up to 500 photos per pick and press **Done** before the time shown in the app (Google closes the picker after a time limit, and a late Done shows "Couldn't add photos"). Tap again to add more; for a whole library use Takeout. Picked photos are downloaded at 2560 px, which is enough for every Instagram size, and kept in the browser's storage so export still works after Google's links expire (about 60 minutes). **Clear all** removes them.
+Using it: tap **Connect & pick photos** and sign in. The second tap (**Pick photos**) opens Google's picker. Choose up to 2,000 photos per pick (Google's maximum) and press **Done** before the time shown in the app (Google closes the picker after a time limit, and a late Done shows "Couldn't add photos"). Tap again to add more; for a whole library use Takeout. Picked photos are downloaded at 2560 px, which is enough for every Instagram size, and kept in the browser's storage so export still works after Google's links expire (about 60 minutes). **Clear all** removes them.
 
 ## Google Takeout (bulk option)
 

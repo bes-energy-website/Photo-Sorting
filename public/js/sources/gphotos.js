@@ -93,7 +93,7 @@ export async function pickPhotos(pickerWindow, { onStatus, signal } = {}) {
     if (signal?.aborted) throw new DOMException("Cancelled", "AbortError");
     if (Date.now() > timeoutAt) {
       throw new Error(
-        "Google closed the picker before Done was pressed, so that selection was lost. Pick again with fewer photos (for example one year or one album at a time, up to 500) and press Done sooner. For a whole library, use Google Takeout instead."
+        "Google closed the picker before Done was pressed, so that selection was lost. Pick again with fewer photos (for example one year or one album at a time; up to 2,000 per pick) and press Done sooner. For a whole library, use Google Takeout instead."
       );
     }
     await sleep(interval);

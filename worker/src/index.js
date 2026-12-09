@@ -660,7 +660,7 @@ async function handleGooglePhotos(request, url, path, cors) {
     const res = await fetch(`${PICKER_API}/sessions`, {
       method: "POST",
       headers: { ...gHeaders, "content-type": "application/json" },
-      body: JSON.stringify({ pickingConfig: { maxItemCount: "500" } }), // smaller picks finish before Google closes the session
+      body: JSON.stringify({ pickingConfig: { maxItemCount: "2000" } }), // Google's maximum per pick; press Done before the session deadline
     });
     return relay(res);
   }
